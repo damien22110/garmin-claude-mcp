@@ -86,7 +86,7 @@ const range = {
 };
 
 export class MyMCP extends McpAgent<Env & Secrets> {
-  server = new McpServer({ name: "Intervals.icu", version: "2.1.0" });
+  server = new McpServer({ name: "Intervals.icu", version: "2.2.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -164,6 +164,139 @@ export class MyMCP extends McpAgent<Env & Secrets> {
                 }),
               )
             : undefined,
+        });
+      },
+    );
+
+    this.server.tool(
+      "analyzeActivity",
+      "Second-by-second analysis of one activity: aerobic decoupling (pace:HR drift between 1st and 2nd half), 10-minute blocks (pace, HR, efficiency), and sensor glitch detection (HR dropouts/spikes, GPS speed spikes, pauses). Defaults to the longest interval; or pass fromMin/toMin.",
+      {
+        activityId: z.string(),
+        fromMin: z.number().optional().describe("Window start, minutes from activity start"),
+        toMin: z.number().optional().describe("Window end, minutes from activity start"),
+        blockMin: z.number().optional().describe("Block size for the table, default 10"),
+      },
+      async ({ activityId, fromMin, toMin, blockMin = 10 }) => {
+        const [streamsRaw, iv] = await Promise.all([
+          this.icu(`/activity/${activityId}/streams?types=time,heartrate,velocity_smooth,altitude`),
+          this.icu(`/activity/${activityId}/intervals`).catch(() => null),
+        ]);
+        const streams = (Array.isArray(streamsRaw) ? streamsRaw : []) as Json[];
+        const get = (t: string) => (streams.find((s) => s.type === t)?.data ?? []) as (number | null)[];
+        const time = get("time");
+        const hr = get("heartrate");
+        const vel = get("velocity_smooth");
+        const alt = get("altitude");
+        if (!time.length) return text({ error: "No streams for this activity" });
+
+        // Window: explicit, else longest interval, else whole activity.
+        let i0 = 0;
+        let i1 = time.length - 1;
+        let source = "whole activity";
+        if (fromMin !== undefined || toMin !== undefined) {
+          const a = (fromMin ?? 0) * 60;
+          const b = (toMin ?? Infinity) * 60;
+          i0 = time.findIndex((t) => (t ?? 0) >= a);
+          const last = time.findIndex((t) => (t ?? 0) > b);
+          i1 = last === -1 ? time.length - 1 : last - 1;
+          source = "fromMin/toMin";
+        } else {
+          const list = ((iv?.icu_intervals ?? iv ?? []) as Json[]).filter(
+            (x) => typeof x.start_index === "number" && typeof x.end_index === "number",
+          );
+          const longest = list.sort((a, b) => b.end_index - b.start_index - (a.end_index - a.start_index))[0];
+          if (longest && longest.end_index - longest.start_index > 300) {
+            i0 = longest.start_index;
+            i1 = Math.min(longest.end_index, time.length - 1);
+            source = "longest interval";
+          }
+        }
+        if (i0 < 0 || i1 <= i0) return text({ error: "Empty window" });
+
+        type Agg = { n: number; hr: number; v: number; secs: number; up: number };
+        const agg = (a: number, b: number): Agg => {
+          const r: Agg = { n: 0, hr: 0, v: 0, secs: 0, up: 0 };
+          for (let i = a; i <= b; i++) {
+            const h = hr[i];
+            const v = vel[i];
+            if (i > a && typeof alt[i] === "number" && typeof alt[i - 1] === "number" && alt[i]! > alt[i - 1]!)
+              r.up += alt[i]! - alt[i - 1]!;
+            if (typeof h !== "number" || h < 60 || typeof v !== "number" || v < 1) continue; // skip stops/dropouts
+            r.n++;
+            r.hr += h;
+            r.v += v;
+          }
+          r.secs = (time[b] ?? 0) - (time[a] ?? 0);
+          if (r.n) {
+            r.hr /= r.n;
+            r.v /= r.n;
+          }
+          return r;
+        };
+        const fmt = (r: Agg) =>
+          clean({
+            min: round(r.secs / 60, 1),
+            pace: pace(r.v),
+            hr: round(r.hr, 0),
+            ef: r.n ? round((r.v * 60) / r.hr, 3) : undefined, // metres per heartbeat
+            dplus: round(r.up, 0),
+          });
+
+        const tMid = ((time[i0] ?? 0) + (time[i1] ?? 0)) / 2;
+        let iMid = i0;
+        while (iMid < i1 && (time[iMid] ?? 0) < tMid) iMid++;
+        const h1 = agg(i0, iMid);
+        const h2 = agg(iMid + 1, i1);
+        const ef1 = h1.n ? h1.v / h1.hr : 0;
+        const ef2 = h2.n ? h2.v / h2.hr : 0;
+        const decoupling = ef1 ? round(((ef1 - ef2) / ef1) * 100, 1) : undefined;
+
+        const blocks: Json[] = [];
+        const step = blockMin * 60;
+        for (let start = time[i0] ?? 0; start < (time[i1] ?? 0); start += step) {
+          let a = i0;
+          while (a < i1 && (time[a] ?? 0) < start) a++;
+          let b = a;
+          while (b < i1 && (time[b + 1] ?? 0) < start + step) b++;
+          if (b > a) blocks.push({ fromMin: round((start - (time[0] ?? 0)) / 60, 0), ...fmt(agg(a, b)) });
+        }
+
+        // Sensor checks over the whole recording.
+        let hrDropouts = 0;
+        let hrJumps = 0;
+        let speedSpikes = 0;
+        let pauses = 0;
+        for (let i = 1; i < time.length; i++) {
+          const dt = (time[i] ?? 0) - (time[i - 1] ?? 0);
+          if (dt > 10) pauses++;
+          const h = hr[i];
+          const hp = hr[i - 1];
+          if (typeof h !== "number" || h < 60) hrDropouts++;
+          else if (typeof hp === "number" && hp >= 60 && Math.abs(h - hp) >= 15 && dt <= 3) hrJumps++;
+          const v = vel[i];
+          if (typeof v === "number" && v > 7) speedSpikes++;
+        }
+        const hrs = hr.filter((h): h is number => typeof h === "number" && h >= 60);
+        const sorted = [...hrs].sort((a, b) => a - b);
+        const p99 = sorted[Math.floor(sorted.length * 0.99)];
+
+        return text({
+          window: { source, fromMin: round(((time[i0] ?? 0) - (time[0] ?? 0)) / 60, 1), toMin: round(((time[i1] ?? 0) - (time[0] ?? 0)) / 60, 1) },
+          overall: fmt(agg(i0, i1)),
+          firstHalf: fmt(h1),
+          secondHalf: fmt(h2),
+          decouplingPct: decoupling,
+          decouplingNote: "Pa:HR drift, positive = efficiency dropped in 2nd half. <5% good aerobic durability.",
+          blocks,
+          sensor: clean({
+            hrDropoutSecs: hrDropouts || undefined,
+            hrJumpsOver15bpm: hrJumps || undefined,
+            hrMax: sorted[sorted.length - 1],
+            hrP99: p99,
+            gpsSpeedSpikes: speedSpikes || undefined,
+            pausesOver10s: pauses || undefined,
+          }),
         });
       },
     );

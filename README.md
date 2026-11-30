@@ -66,6 +66,7 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `getAthleteSettings` | Weight, max/threshold HR, threshold pace, HR and pace zones |
 | `getRecentActivities` | Recent training history (compact: km, pace, HR, D+, load, RPE) |
 | `getActivity` | One activity with its laps/intervals |
+| `analyzeActivity` | Aerobic decoupling (1st vs 2nd half), 10-min blocks, sensor glitch detection |
 | `getWellness` | Sleep, HRV, resting HR, weight, fitness/fatigue/form |
 | `logWeight` | Records body weight for a day |
 | `logWellness` | Records soreness, fatigue, stress, mood, motivation, injury, sleep quality, notes |
