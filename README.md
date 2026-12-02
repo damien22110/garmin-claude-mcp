@@ -83,6 +83,15 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 
 Read tools return a compact summary by default to keep responses small; pass `full: true` for the raw intervals.icu objects. Ranges accept `oldest` / `newest` (YYYY-MM-DD).
 
+## Coaching friends (multi-athlete)
+
+Every tool accepts an optional `athlete` argument, so one server can read and plan for several people with your own API key.
+
+1. Your friend creates a free intervals.icu account and connects Garmin (or Strava).
+2. In intervals.icu, they add you as their coach and you accept. Your API key can then reach their data.
+3. Store their id under a short name: `npx wrangler secret put ATHLETES` with `{"hugo":"i123456"}` (or set it in the Cloudflare dashboard).
+4. Ask Claude things like "plan Hugo's week" — calls go to Hugo with `athlete: "hugo"`. Omit it (or use `"me"`) for yourself. `listAthletes` checks access.
+
 ## First prompt to try
 
 ```

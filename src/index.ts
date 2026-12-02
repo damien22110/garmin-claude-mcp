@@ -2,12 +2,22 @@ import { McpAgent } from "agents/mcp";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const BASE = "https://intervals.icu/api/v1";
 const DAY = 86400000;
 
 type Json = Record<string, any>;
-type Secrets = { INTERVALS_API_KEY: string; INTERVALS_ATHLETE_ID: string; MCP_PASSWORD: string };
+type Secrets = {
+  INTERVALS_API_KEY: string;
+  INTERVALS_ATHLETE_ID: string;
+  MCP_PASSWORD: string;
+  /** Optional JSON map of coached athletes, e.g. {"hugo":"i123456"}. They must accept you as coach on intervals.icu. */
+  ATHLETES?: string;
+};
+
+// Athlete id for the tool call in progress (per call, safe with concurrent calls).
+const currentAthlete = new AsyncLocalStorage<string>();
 
 const isoDate = (d: Date) => d.toISOString().slice(0, 10);
 const daysFromNow = (n: number) => isoDate(new Date(Date.now() + n * DAY));
@@ -86,7 +96,7 @@ const range = {
 };
 
 export class MyMCP extends McpAgent<Env & Secrets> {
-  server = new McpServer({ name: "Intervals.icu", version: "2.2.0" });
+  server = new McpServer({ name: "Intervals.icu", version: "2.3.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -107,6 +117,29 @@ export class MyMCP extends McpAgent<Env & Secrets> {
     }
   }
 
+  private athletes(): Record<string, string> {
+    try {
+      const m = JSON.parse(this.env.ATHLETES || "{}");
+      return Object.fromEntries(Object.entries(m).map(([k, v]) => [k.toLowerCase(), String(v)]));
+    } catch {
+      return {};
+    }
+  }
+
+  /** Resolve the optional `athlete` argument: empty/"me" = owner, a known name, or a raw intervals.icu id. */
+  private resolveAthlete(name?: string) {
+    if (!name || ["me", "moi"].includes(name.toLowerCase())) return this.env.INTERVALS_ATHLETE_ID;
+    const known = this.athletes();
+    const hit = known[name.toLowerCase()];
+    if (hit) return hit;
+    if (/^i?\d+$/.test(name)) return name;
+    throw new Error(`Unknown athlete "${name}". Known: me, ${Object.keys(known).join(", ") || "(none)"}`);
+  }
+
+  private aid() {
+    return currentAthlete.getStore() ?? this.env.INTERVALS_ATHLETE_ID;
+  }
+
   private updateBody(u: { date?: string; name?: string; type?: string; description?: string }) {
     const body: Json = {};
     if (u.date) body.start_date_local = `${u.date}T00:00:00`;
@@ -117,7 +150,44 @@ export class MyMCP extends McpAgent<Env & Secrets> {
   }
 
   async init() {
-    const athlete = this.env.INTERVALS_ATHLETE_ID;
+    // Every tool gets an optional `athlete` argument (coached athletes); the call runs in that athlete's context.
+    const register = this.server.tool.bind(this.server) as any;
+    (this.server as any).tool = (name: string, description: string, schema: Json, handler: any) =>
+      register(
+        name,
+        description,
+        {
+          ...schema,
+          athlete: z
+            .string()
+            .optional()
+            .describe('Whose data: omit or "me" for the owner, or a coached athlete name (see listAthletes)'),
+        },
+        async (args: Json, extra: any) => {
+          const id = this.resolveAthlete(args.athlete);
+          return currentAthlete.run(id, () => handler(args, extra));
+        },
+      );
+
+    this.server.tool(
+      "listAthletes",
+      "Athletes this server can read and plan for: the owner plus coached athletes (they must accept the owner as coach on intervals.icu).",
+      {},
+      async () => {
+        const list = [{ name: "me", id: this.env.INTERVALS_ATHLETE_ID }, ...Object.entries(this.athletes()).map(([name, id]) => ({ name, id }))];
+        const checked = await Promise.all(
+          list.map(async (a) => {
+            try {
+              const p = await currentAthlete.run(a.id, () => this.icu(`/athlete/${a.id}`));
+              return { ...a, fullName: p.name, access: "ok" };
+            } catch (e) {
+              return { ...a, access: String(e).slice(0, 120) };
+            }
+          }),
+        );
+        return text(checked);
+      },
+    );
 
     // ---------- Activities (done) ----------
 
@@ -132,7 +202,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       async ({ days = 14, oldest, newest, full }) => {
         const from = oldest ?? daysFromNow(-days);
         const q = `oldest=${from}${newest ? `&newest=${newest}` : ""}`;
-        const data: Json[] = await this.icu(`/athlete/${athlete}/activities?${q}`);
+        const data: Json[] = await this.icu(`/athlete/${this.aid()}/activities?${q}`);
         return text(full ? data : data.map(compactActivity));
       },
     );
@@ -314,7 +384,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       async ({ days = 7, oldest, newest, full }) => {
         const from = oldest ?? daysFromNow(-days);
         const q = `oldest=${from}${newest ? `&newest=${newest}` : ""}`;
-        const data: Json[] = await this.icu(`/athlete/${athlete}/wellness?${q}`);
+        const data: Json[] = await this.icu(`/athlete/${this.aid()}/wellness?${q}`);
         return text(full ? data : data.map(compactWellness));
       },
     );
@@ -328,7 +398,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       },
       async ({ weight, date }) => {
         const day = date ?? isoDate(new Date());
-        const data = await this.icu(`/athlete/${athlete}/wellness/${day}`, {
+        const data = await this.icu(`/athlete/${this.aid()}/wellness/${day}`, {
           method: "PUT",
           body: JSON.stringify({ id: day, weight }),
         });
@@ -351,7 +421,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       async ({ days = 14, oldest, newest, category, withDescription, full }) => {
         const from = oldest ?? isoDate(new Date());
         const to = newest ?? daysFromNow(days);
-        let data: Json[] = await this.icu(`/athlete/${athlete}/events?oldest=${from}&newest=${to}`);
+        let data: Json[] = await this.icu(`/athlete/${this.aid()}/events?oldest=${from}&newest=${to}`);
         if (category) data = data.filter((e) => e.category === category);
         return text(full ? data : data.map((e) => compactEvent(e, withDescription)));
       },
@@ -362,7 +432,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       "Full details of one planned event (description and structured steps).",
       { eventId: z.number().describe("Event ID from listUpcomingEvents") },
       async ({ eventId }) => {
-        const e = await this.icu(`/athlete/${athlete}/events/${eventId}`);
+        const e = await this.icu(`/athlete/${this.aid()}/events/${eventId}`);
         return text({ ...compactEvent(e, true), steps: e.workout_doc?.steps });
       },
     );
@@ -401,11 +471,11 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           b.dplus += x.total_elevation_gain ?? 0;
         };
         if (source !== "done") {
-          const ev: Json[] = await this.icu(`/athlete/${athlete}/events?oldest=${from}&newest=${to}`);
+          const ev: Json[] = await this.icu(`/athlete/${this.aid()}/events?oldest=${from}&newest=${to}`);
           ev.filter((e) => e.category === "WORKOUT").forEach((e) => add(bucket(e.start_date_local, "planned"), e));
         }
         if (source !== "planned") {
-          const act: Json[] = await this.icu(`/athlete/${athlete}/activities?oldest=${from}&newest=${to}`);
+          const act: Json[] = await this.icu(`/athlete/${this.aid()}/activities?oldest=${from}&newest=${to}`);
           act.forEach((a) => add(bucket(a.start_date_local, "done"), a));
         }
         const fmt = (b?: Json) =>
@@ -432,9 +502,9 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       async () => {
         const today = isoDate(new Date());
         const [well, acts, evs]: Json[][] = await Promise.all([
-          this.icu(`/athlete/${athlete}/wellness?oldest=${daysFromNow(-7)}&newest=${today}`),
-          this.icu(`/athlete/${athlete}/activities?oldest=${daysFromNow(-7)}`),
-          this.icu(`/athlete/${athlete}/events?oldest=${today}&newest=${daysFromNow(3)}`),
+          this.icu(`/athlete/${this.aid()}/wellness?oldest=${daysFromNow(-7)}&newest=${today}`),
+          this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-7)}`),
+          this.icu(`/athlete/${this.aid()}/events?oldest=${today}&newest=${daysFromNow(3)}`),
         ]);
         const w = well.map(compactWellness);
         const last = w[w.length - 1] ?? {};
@@ -473,7 +543,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       "Athlete profile and zones: weight, max/threshold HR, threshold pace, HR and pace zones per sport.",
       { full: z.boolean().optional().describe("Return the raw athlete object") },
       async ({ full }) => {
-        const a = await this.icu(`/athlete/${athlete}`);
+        const a = await this.icu(`/athlete/${this.aid()}`);
         if (full) return text(a);
         const sports = ((a.sportSettings ?? []) as Json[]).map((s) =>
           clean({
@@ -505,7 +575,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         description: z.string().describe("Structured steps, e.g. '- 10m Z2\\n- 6x800m Z4, 400m Z1 jog\\n- 10m Z2'"),
       },
       async ({ date, name, type, description }) => {
-        const data = await this.icu(`/athlete/${athlete}/events`, {
+        const data = await this.icu(`/athlete/${this.aid()}/events`, {
           method: "POST",
           body: JSON.stringify({ start_date_local: `${date}T00:00:00`, category: "WORKOUT", type, name, description }),
         });
@@ -524,7 +594,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         description: z.string().optional(),
       },
       async ({ eventId, ...u }) => {
-        const data = await this.icu(`/athlete/${athlete}/events/${eventId}`, {
+        const data = await this.icu(`/athlete/${this.aid()}/events/${eventId}`, {
           method: "PUT",
           body: JSON.stringify(this.updateBody(u)),
         });
@@ -554,7 +624,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         // Sequential on purpose: gentle on the intervals.icu rate limit.
         for (const { eventId, ...u } of updates) {
           try {
-            const data = await this.icu(`/athlete/${athlete}/events/${eventId}`, {
+            const data = await this.icu(`/athlete/${this.aid()}/events/${eventId}`, {
               method: "PUT",
               body: JSON.stringify(this.updateBody(u)),
             });
@@ -585,7 +655,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       },
       async ({ date, ...fields }) => {
         const day = date ?? isoDate(new Date());
-        const data = await this.icu(`/athlete/${athlete}/wellness/${day}`, {
+        const data = await this.icu(`/athlete/${this.aid()}/wellness/${day}`, {
           method: "PUT",
           body: JSON.stringify(clean({ id: day, ...fields })),
         });
@@ -646,7 +716,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         const results: Json[] = [];
         for (const e of events) {
           try {
-            const data = await this.icu(`/athlete/${athlete}/events`, {
+            const data = await this.icu(`/athlete/${this.aid()}/events`, {
               method: "POST",
               body: JSON.stringify(
                 clean({
@@ -677,7 +747,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         const results: Json[] = [];
         for (const id of eventIds) {
           try {
-            await this.icu(`/athlete/${athlete}/events/${id}`, { method: "DELETE" });
+            await this.icu(`/athlete/${this.aid()}/events/${id}`, { method: "DELETE" });
             results.push({ ok: true, id });
           } catch (err) {
             results.push({ ok: false, id, error: String(err) });
@@ -692,7 +762,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       "Delete one calendar event (workout, note or race).",
       { eventId: z.number().describe("Event ID from listUpcomingEvents") },
       async ({ eventId }) => {
-        const data = await this.icu(`/athlete/${athlete}/events/${eventId}`, { method: "DELETE" });
+        const data = await this.icu(`/athlete/${this.aid()}/events/${eventId}`, { method: "DELETE" });
         return text(data);
       },
     );
