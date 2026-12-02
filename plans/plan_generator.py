@@ -141,7 +141,7 @@ W = [
   ("Côtes longues 6x5'", cotes(6, "5m", "3m")), ("EF 45'", ef(45)),
   ("EF 40' + 4 LD · veille du choc", ef(40, 4)),
   ("CHOC · 5h · 1800 D+ · test 90-100 g/h", sl(300, 1800, 90, 95, "LE GRAND BOUT DE LA PRÉPA. Tenue, chaussures et sac de course. Test nutrition 90-100 g/h : si zéro souci, c'est le plan du jour J.")),
-  ("CHOC J2 · Vélo Z2 2h sur jambes fatiguées", 120, False)),
+  ("CHOC J2 · EF 1h45 · 500 D+ sur jambes fatiguées", 105, "run")),
  ("2027-02-15", "recup", None, (s0, 10, 0, True),
   ("EF 45' · post-choc", ef(45)), ("Seuil 2x10 · recalage", seuil(2, 10)),
   ("EF 45' + 4 LD", ef(45, 4)), ("SL 2h30 · 800 D+ · assimilation", sl(150, 800, 0, 80)), ("Vélo Z2 1h30", 90, False)),
@@ -177,7 +177,11 @@ def build():
         for k, s in ((1, tue), (2, wed), (4, fri), (5, sat)):
             if s:
                 ev.append({"date": day(k), "type": "Run", "name": s[0], "description": s[1]})
-        if sun:
+        if sun and sun[2] == "run":  # choc weekend: back-to-back running
+            ev.append({"date": day(6), "type": "Run", "name": sun[0], "description":
+                       "CHOC J2 : courir sur les jambes de la veille = la 2e moitié de l'ultra. TOUT FACILE, FC ≤ 145, marche active dans chaque côte.\n\n"
+                       f"Sortie longue\n- Footing très facile FC ≤ 145, marche dans les côtes {mins(sun[1])} 5:45-7:00/km Pace"})
+        elif sun:
             ev.append({"date": day(6), "type": "Ride", "name": sun[0], "minutes": sun[1], "description": velo(sun[1], sun[2])})
     r = P["race"]
     ev.append({"date": r["date"], "category": "RACE_A", "type": "TrailRun", "name": r["name"], "km": r["km"], "minutes": r["min"],
