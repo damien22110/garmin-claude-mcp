@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { nextWeek, predictRace, readiness } from "./coach";
+import { gapFactor, nextWeek, predictRace, readiness, sessionSpikes, SESSION_CAP } from "./coach";
 import { COEF, impactFromStreams, impactFromSummary, loadSeries, median, status, type Impact, type RunRefs, type RunSummary } from "./tolerance";
 
 const BASE = "https://intervals.icu/api/v1";
@@ -92,13 +92,37 @@ const compactWellness = (w: Json) =>
     vo2max: w.vo2max,
   });
 
+const isRun = (a: Json) => String(a.type).includes("Run") && a.type !== "VirtualRun";
+/** Typical outdoor run speed (m/s): median average speed of runs of 30+ min. Used to estimate km of time-only planned runs. */
+const typicalRunSpeed = (acts: Json[]) => {
+  const v = acts
+    .filter((a) => isRun(a) && (a.moving_time ?? 0) >= 1800 && typeof a.average_speed === "number" && a.average_speed > 1)
+    .map((a) => a.average_speed as number)
+    .sort((a, b) => a - b);
+  return v.length ? v[Math.floor(v.length / 2)] : 2.7; // ~6:10/km fallback
+};
+/** Planned km of an event: its distance, else duration x typical speed (flagged as estimated). */
+const plannedKm = (e: Json, speed: number) => {
+  if (typeof e.distance === "number" && e.distance > 0) return { km: e.distance / 1000, estimated: false };
+  if (typeof e.moving_time === "number" && e.moving_time > 0) return { km: (e.moving_time * speed) / 1000, estimated: true };
+  return { km: 0, estimated: false };
+};
+/** Longest single run (km) in the 30 days before `date` (exclusive). */
+const longestRun30d = (acts: Json[], date: string) => {
+  const from = isoDate(new Date(Date.parse(`${date}T00:00:00Z`) - 30 * DAY));
+  const km = acts
+    .filter((a) => isRun(a) && String(a.start_date_local).slice(0, 10) >= from && String(a.start_date_local).slice(0, 10) < date)
+    .map((a) => (a.distance ?? 0) / 1000);
+  return km.length ? Math.max(...km) : undefined;
+};
+
 const range = {
   oldest: z.string().optional().describe("YYYY-MM-DD, inclusive"),
   newest: z.string().optional().describe("YYYY-MM-DD, inclusive"),
 };
 
 export class MyMCP extends McpAgent<Env & Secrets> {
-  server = new McpServer({ name: "Intervals.icu", version: "2.3.0" });
+  server = new McpServer({ name: "Intervals.icu", version: "2.4.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -266,6 +290,10 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           roomRealKmApprox: round(room / perKm, 1),
           impactPerKm: round(perKm, 2),
           chronicWeeklyImpactKm: round(now.chronic, 1),
+          ...(() => {
+            const l30 = longestRun30d(runs, daysFromNow(1));
+            return l30 ? { longestRun30dKm: round(l30, 1), nextRunMaxKm: round(l30 * SESSION_CAP, 1) } : {};
+          })(),
         },
         weeks: [...weeksOut.values()].map((w) =>
           clean({
@@ -298,7 +326,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           }),
         notes: clean({
           model:
-            "Approximation, not Garmin's algorithm. 1 impact km = 1 km easy on flat. Tolerance = 1.3 x 6-week chronic load, refreshed Mondays.",
+            "Approximation, not Garmin's algorithm. 1 impact km = 1 km easy on flat. Tolerance = 1.3 x 6-week chronic load (ratio 1 = acute:chronic 1.3), refreshed Mondays. nextRunMaxKm: no single run more than 10% longer than the longest of the last 30 days (Frandsen et al., BJSM 2025), the strongest load-injury signal in runners.",
           refs: { easyPace: pace(refs.vEasy), voRefMm: round(refs.voRef, 0), gctRefMs: round(refs.gctRef, 0), weightRefKg: refs.weightRef },
           pendingStreams:
             fetched >= MAX_FETCH && recent.some((a) => impacts.get(a.id)?.method === "summary")
@@ -399,7 +427,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
 
     this.server.tool(
       "analyzeActivity",
-      "Second-by-second analysis of one activity: aerobic decoupling (pace:HR drift between 1st and 2nd half), 10-minute blocks (pace, HR, efficiency), and sensor glitch detection (HR dropouts/spikes, GPS speed spikes, pauses). Defaults to the longest interval; or pass fromMin/toMin.",
+      "Second-by-second analysis of one activity: aerobic decoupling (pace:HR drift between 1st and 2nd half) on raw pace AND on grade-adjusted pace (GAP), with a terrain check (are both halves comparable in D+/D-?), 10-minute blocks (pace, GAP, HR, efficiency, D+), and sensor glitch detection (HR dropouts/spikes, GPS speed spikes, pauses). On trail, use gapDecouplingPct. Defaults to the longest interval; or pass fromMin/toMin.",
       {
         activityId: z.string(),
         fromMin: z.number().optional().describe("Window start, minutes from activity start"),
@@ -408,7 +436,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       },
       async ({ activityId, fromMin, toMin, blockMin = 10 }) => {
         const [streamsRaw, iv] = await Promise.all([
-          this.icu(`/activity/${activityId}/streams?types=time,heartrate,velocity_smooth,altitude`),
+          this.icu(`/activity/${activityId}/streams?types=time,heartrate,velocity_smooth,altitude,distance`),
           this.icu(`/activity/${activityId}/intervals`).catch(() => null),
         ]);
         const streams = (Array.isArray(streamsRaw) ? streamsRaw : []) as Json[];
@@ -417,7 +445,32 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         const hr = get("heartrate");
         const vel = get("velocity_smooth");
         const alt = get("altitude");
+        const distS = get("distance");
         if (!time.length) return text({ error: "No streams for this activity" });
+
+        // Grade over the last ~20 m at each sample, for grade-adjusted pace.
+        const n = time.length;
+        const dist: number[] = new Array(n);
+        let acc = 0;
+        for (let i = 0; i < n; i++) {
+          const d = distS[i];
+          if (typeof d === "number") acc = d;
+          else if (i > 0) {
+            const dt = (time[i] ?? 0) - (time[i - 1] ?? 0);
+            const v = vel[i];
+            if (typeof v === "number" && dt > 0 && dt < 30) acc += v * dt;
+          }
+          dist[i] = acc;
+        }
+        const grade: number[] = new Array(n).fill(0);
+        let j = 0;
+        for (let i = 1; i < n; i++) {
+          while (j < i - 1 && dist[i] - dist[j + 1] >= 20) j++;
+          const span = dist[i] - dist[j];
+          const a1 = alt[i];
+          const a0 = alt[j];
+          if (span >= 10 && typeof a1 === "number" && typeof a0 === "number") grade[i] = Math.max(-0.4, Math.min(0.4, (a1 - a0) / span));
+        }
 
         // Window: explicit, else longest interval, else whole activity.
         let i0 = 0;
@@ -443,23 +496,27 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         }
         if (i0 < 0 || i1 <= i0) return text({ error: "Empty window" });
 
-        type Agg = { n: number; hr: number; v: number; secs: number; up: number };
+        type Agg = { n: number; hr: number; v: number; gap: number; secs: number; up: number; down: number };
         const agg = (a: number, b: number): Agg => {
-          const r: Agg = { n: 0, hr: 0, v: 0, secs: 0, up: 0 };
+          const r: Agg = { n: 0, hr: 0, v: 0, gap: 0, secs: 0, up: 0, down: 0 };
           for (let i = a; i <= b; i++) {
             const h = hr[i];
             const v = vel[i];
             if (i > a && typeof alt[i] === "number" && typeof alt[i - 1] === "number" && alt[i]! > alt[i - 1]!)
               r.up += alt[i]! - alt[i - 1]!;
+            if (i > a && typeof alt[i] === "number" && typeof alt[i - 1] === "number" && alt[i]! < alt[i - 1]!)
+              r.down += alt[i - 1]! - alt[i]!;
             if (typeof h !== "number" || h < 60 || typeof v !== "number" || v < 1) continue; // skip stops/dropouts
             r.n++;
             r.hr += h;
             r.v += v;
+            r.gap += v * gapFactor(grade[i] ?? 0);
           }
           r.secs = (time[b] ?? 0) - (time[a] ?? 0);
           if (r.n) {
             r.hr /= r.n;
             r.v /= r.n;
+            r.gap /= r.n;
           }
           return r;
         };
@@ -467,9 +524,11 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           clean({
             min: round(r.secs / 60, 1),
             pace: pace(r.v),
+            gap: pace(r.gap),
             hr: round(r.hr, 0),
             ef: r.n ? round((r.v * 60) / r.hr, 3) : undefined, // metres per heartbeat
             dplus: round(r.up, 0),
+            dminus: round(r.down, 0),
           });
 
         const tMid = ((time[i0] ?? 0) + (time[i1] ?? 0)) / 2;
@@ -480,6 +539,12 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         const ef1 = h1.n ? h1.v / h1.hr : 0;
         const ef2 = h2.n ? h2.v / h2.hr : 0;
         const decoupling = ef1 ? round(((ef1 - ef2) / ef1) * 100, 1) : undefined;
+        const g1 = h1.n ? h1.gap / h1.hr : 0;
+        const g2 = h2.n ? h2.gap / h2.hr : 0;
+        const gapDecoupling = g1 ? round(((g1 - g2) / g1) * 100, 1) : undefined;
+        const climb1 = h1.up + h1.down;
+        const climb2 = h2.up + h2.down;
+        const terrainComparable = Math.abs(climb1 - climb2) <= Math.max(100, 0.3 * Math.max(climb1, climb2));
 
         const blocks: Json[] = [];
         const step = blockMin * 60;
@@ -516,7 +581,11 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           firstHalf: fmt(h1),
           secondHalf: fmt(h2),
           decouplingPct: decoupling,
-          decouplingNote: "Pa:HR drift, positive = efficiency dropped in 2nd half. <5% good aerobic durability.",
+          gapDecouplingPct: gapDecoupling,
+          terrainComparable,
+          decouplingNote: terrainComparable
+            ? "Pace:HR drift, positive = efficiency dropped in 2nd half. <5% good aerobic durability."
+            : "Halves differ in climbing: raw decoupling is not meaningful here. Read gapDecouplingPct (grade-adjusted, approximate) and the HR on climbs in the blocks.",
           blocks,
           sensor: clean({
             hrDropoutSecs: hrDropouts || undefined,
@@ -559,7 +628,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
 
     this.server.tool(
       "nextWeekLoad",
-      "Closed-loop weekly load target for the next 7 days: solves the fitness (CTL) ramp, capped by a +20% spike limit, a form floor (TSB -30), HRV readiness, 3:1 recovery-week cycling, race taper (from the next RACE_A or raceDate) and running tolerance (max running km). Returns target load, projected CTL/ATL/form, per-day split with minutes, monotony/strain (Foster) and the reasons. Use it to adjust the planned week with bulkUpdateWorkouts.",
+      "Closed-loop weekly load target for the next 7 days: solves the fitness (CTL) ramp (5/week green, 3 amber, 0 red, max 8), capped at +30% vs recent build weeks (recovery weeks excluded, never vs last week alone), a form floor (TSB -30), 3:1 recovery-week cycling, race taper (from the next RACE_A or raceDate) and running tolerance. Returns target load, projected CTL/ATL/form, per-day split with minutes, max running km, the long-run ceiling (+10% vs longest run of the last 30 days), monotony/strain (Foster) and the reasons. Use it with checkPlannedRuns, then adjust the week with bulkUpdateWorkouts.",
       {
         raceDate: z.string().optional().describe("YYYY-MM-DD; default: next RACE_A in the calendar"),
         rampPerWeek: z.number().min(0).max(8).optional().describe("Override CTL ramp per week (default from readiness: 5 green, 3 amber)"),
@@ -568,7 +637,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         const today = isoDate(new Date());
         const [wRows, acts, tol, races] = await Promise.all([
           this.icu(`/athlete/${this.aid()}/wellness?oldest=${daysFromNow(-60)}&newest=${today}`) as Promise<Json[]>,
-          this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-35)}&newest=${today}`) as Promise<Json[]>,
+          this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-49)}&newest=${today}`) as Promise<Json[]>,
           this.computeTolerance(2, 42).catch(() => ({}) as Json),
           raceDate
             ? Promise.resolve([] as Json[])
@@ -579,11 +648,13 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         const lastW = [...wRows].sort((a, b) => String(a.id).localeCompare(String(b.id))).filter((r) => typeof r.ctl === "number").pop() ?? {};
 
         const daily = new Map<string, number>();
+        const dailyRunKm = new Map<string, number>();
         let runLoad = 0;
         let runH = 0;
         for (const a of acts) {
           const d = String(a.start_date_local).slice(0, 10);
           daily.set(d, (daily.get(d) ?? 0) + (a.icu_training_load ?? 0));
+          if (isRun(a)) dailyRunKm.set(d, (dailyRunKm.get(d) ?? 0) + (a.distance ?? 0) / 1000);
           if (String(a.type).includes("Run") && a.icu_training_load && a.moving_time) {
             runLoad += a.icu_training_load;
             runH += a.moving_time / 3600;
@@ -593,7 +664,11 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         const thisWeek = weekStart(today);
         const weekly = new Map<string, number>();
         for (const [d, l] of daily) if (weekStart(d) < thisWeek) weekly.set(weekStart(d), (weekly.get(weekStart(d)) ?? 0) + l);
-        const completedWeeks = [...weekly.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, l]) => l).slice(-4);
+        const weekKeys = [...weekly.keys()].sort().slice(-6);
+        const completedWeeks = weekKeys.map((w) => weekly.get(w) ?? 0);
+        const runKmByWeek = new Map<string, number>();
+        for (const [d, k] of dailyRunKm) runKmByWeek.set(weekStart(d), (runKmByWeek.get(weekStart(d)) ?? 0) + k);
+        const completedRunKmWeeks = weekKeys.map((w) => runKmByWeek.get(w) ?? 0);
 
         const t = (tol as Json).today ?? {};
         const plan = nextWeek({
@@ -609,6 +684,8 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           loadPerHour: runH > 0 ? runLoad / runH : undefined,
           raceDate: race,
           rampPerWeek,
+          completedRunKmWeeks,
+          longestRun30dKm: longestRun30d(acts, daysFromNow(1)),
         });
         return text({ raceDate: race, readiness: { status: ready.status, flags: ready.flags }, now: { ctl: round(lastW.ctl), atl: round(lastW.atl), form: round((lastW.ctl ?? 0) - (lastW.atl ?? 0)) }, runningTolerance: t, ...plan });
       },
@@ -636,6 +713,41 @@ export class MyMCP extends McpAgent<Env & Secrets> {
             avgHr: a.average_heartrate,
           }));
         return text(predictRace(runs, { km: dist, dplus, cutoffH, aidStations }));
+      },
+    );
+
+    this.server.tool(
+      "checkPlannedRuns",
+      "Single-session spike check on the planned calendar (Frandsen et al., BJSM 2025, 5,205 Garmin runners): each planned run vs the longest run of the 30 days before it (completed runs plus earlier planned runs, assumed done). Over +10% raises overuse-injury rate (x1.64 for +10-30%, x1.52 for +30-100%, x2.28 above). Time-only workouts (treadmill, trail by duration) get km estimated from your typical run speed. Returns per run: km, reference km, ratio, status, max km.",
+      {
+        days: z.number().min(1).max(120).optional().describe("Days ahead to check, default 28"),
+        onlyProblems: z.boolean().optional().describe("Return only runs over +10%"),
+      },
+      async ({ days = 28, onlyProblems }) => {
+        const today = isoDate(new Date());
+        const [acts, evs]: Json[][] = await Promise.all([
+          this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-42)}&newest=${today}`),
+          this.icu(`/athlete/${this.aid()}/events?oldest=${today}&newest=${daysFromNow(days)}`),
+        ]);
+        const speed = typicalRunSpeed(acts);
+        const doneIds = new Set(evs.map((e) => e.paired_activity_id).filter(Boolean));
+        const done = acts
+          .filter(isRun)
+          .map((a) => ({ date: String(a.start_date_local).slice(0, 10), km: (a.distance ?? 0) / 1000 }));
+        const planned = evs
+          .filter((e) => e.category === "WORKOUT" && String(e.type).includes("Run") && !e.paired_activity_id && !doneIds.has(e.id))
+          .map((e) => {
+            const p = plannedKm(e, speed);
+            return { id: e.id, date: String(e.start_date_local).slice(0, 10), name: e.name, km: p.km, estimated: p.estimated || undefined };
+          })
+          .filter((p) => p.km > 0 && p.date >= today);
+        let rows = sessionSpikes(done, planned);
+        if (onlyProblems) rows = rows.filter((r) => r.status !== "ok" && r.refKm !== undefined);
+        return text({
+          typicalPace: pace(speed),
+          rule: "No single run more than 10% longer than the longest run of the previous 30 days. Prescribe long runs as duration + D+ range with maxKm as the ceiling.",
+          runs: rows.map((r) => clean(r as Json)),
+        });
       },
     );
 
@@ -707,7 +819,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
 
     this.server.tool(
       "weeklySummary",
-      "Totals per ISO week (Mon-Sun): planned sessions from the calendar and/or completed activities. Run km/hours, other cardio hours, strength sessions, D+, load.",
+      "Totals per ISO week (Mon-Sun): planned sessions from the calendar and/or completed activities. Run km/hours, other cardio hours, strength sessions, D+, load. Planned runs written as a duration only (treadmill, trail by time) get km estimated from your typical run speed; runKmEstimated says how many planned km are estimates.",
       {
         ...range,
         source: z.enum(["planned", "done", "both"]).optional().describe("Default both"),
@@ -723,7 +835,8 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           row[kind] ??= { runKm: 0, runH: 0, otherH: 0, strength: 0, mobility: 0, dplus: 0, load: 0, sessions: 0 };
           return row[kind];
         };
-        const add = (b: Json, x: Json) => {
+        let speed = 2.7;
+        const add = (b: Json, x: Json, planned = false) => {
           const h = (x.moving_time ?? 0) / 3600;
           b.sessions += 1;
           b.load += x.icu_training_load ?? 0;
@@ -733,19 +846,23 @@ export class MyMCP extends McpAgent<Env & Secrets> {
             else b.mobility += 1;
           }
           else if (String(x.type).includes("Run")) {
-            b.runKm += (x.distance ?? 0) / 1000;
+            if (planned) {
+              const p = plannedKm(x, speed);
+              b.runKm += p.km;
+              if (p.estimated) b.runKmEstimated = (b.runKmEstimated ?? 0) + p.km;
+            } else b.runKm += (x.distance ?? 0) / 1000;
             b.runH += h;
           } else b.otherH += h;
           b.dplus += x.total_elevation_gain ?? 0;
         };
-        if (source !== "done") {
-          const ev: Json[] = await this.icu(`/athlete/${this.aid()}/events?oldest=${from}&newest=${to}`);
-          ev.filter((e) => e.category === "WORKOUT").forEach((e) => add(bucket(e.start_date_local, "planned"), e));
-        }
-        if (source !== "planned") {
-          const act: Json[] = await this.icu(`/athlete/${this.aid()}/activities?oldest=${from}&newest=${to}`);
-          act.forEach((a) => add(bucket(a.start_date_local, "done"), a));
-        }
+        const [ev, act, recent]: (Json[] | undefined)[] = await Promise.all([
+          source !== "done" ? this.icu(`/athlete/${this.aid()}/events?oldest=${from}&newest=${to}`) : undefined,
+          source !== "planned" ? this.icu(`/athlete/${this.aid()}/activities?oldest=${from}&newest=${to}`) : undefined,
+          source !== "done" ? this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-42)}&newest=${daysFromNow(0)}`) : undefined,
+        ]);
+        if (recent) speed = typicalRunSpeed(recent);
+        ev?.filter((e) => e.category === "WORKOUT").forEach((e) => add(bucket(e.start_date_local, "planned"), e, true));
+        act?.forEach((a) => add(bucket(a.start_date_local, "done"), a));
         const fmt = (b?: Json) =>
           b && {
             ...b,
@@ -755,6 +872,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
             dplus: Math.round(b.dplus) || undefined,
             load: Math.round(b.load),
             mobility: b.mobility || undefined,
+            runKmEstimated: b.runKmEstimated ? round(b.runKmEstimated, 1) : undefined,
           };
         const rows = [...weeks.values()]
           .sort((a, b) => a.week.localeCompare(b.week))
