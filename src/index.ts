@@ -122,7 +122,7 @@ const range = {
 };
 
 export class MyMCP extends McpAgent<Env & Secrets> {
-  server = new McpServer({ name: "Intervals.icu", version: "2.4.0" });
+  server = new McpServer({ name: "Intervals.icu", version: "2.5.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -427,7 +427,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
 
     this.server.tool(
       "analyzeActivity",
-      "Second-by-second analysis of one activity: aerobic decoupling (pace:HR drift between 1st and 2nd half) on raw pace AND on grade-adjusted pace (GAP), with a terrain check (are both halves comparable in D+/D-?), 10-minute blocks (pace, GAP, HR, efficiency, D+), and sensor glitch detection (HR dropouts/spikes, GPS speed spikes, pauses). On trail, use gapDecouplingPct. Defaults to the longest interval; or pass fromMin/toMin.",
+      "Second-by-second analysis of one activity: aerobic decoupling (pace:HR drift between 1st and 2nd half) on raw pace AND on grade-adjusted pace (GAP), with a terrain check (are both halves comparable in D+/D-?), a climb/descent profile (VAM in m/h on climbs, pace and HR on descents and steep descents, 1st vs 2nd half), 10-minute blocks (pace, GAP, HR, efficiency, D+), and sensor glitch detection (HR dropouts/spikes, GPS speed spikes, pauses). On trail, use gapDecouplingPct. Defaults to the longest interval; or pass fromMin/toMin.",
       {
         activityId: z.string(),
         fromMin: z.number().optional().describe("Window start, minutes from activity start"),
@@ -542,6 +542,49 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         const g1 = h1.n ? h1.gap / h1.hr : 0;
         const g2 = h2.n ? h2.gap / h2.hr : 0;
         const gapDecoupling = g1 ? round(((g1 - g2) / g1) * 100, 1) : undefined;
+        // Climb / descent profile over the window (grade buckets).
+        type Bucket = { secs: number; m: number; gain: number; loss: number; hr: number; hrN: number };
+        const nb = (): Bucket => ({ secs: 0, m: 0, gain: 0, loss: 0, hr: 0, hrN: 0 });
+        const terrain = (a: number, b: number) => {
+          const up = nb(), flat = nb(), down = nb(), steepDown = nb();
+          for (let i = Math.max(a, 1); i <= b; i++) {
+            const dt = (time[i] ?? 0) - (time[i - 1] ?? 0);
+            const ds = dist[i] - dist[i - 1];
+            if (!(dt > 0) || dt > 10 || !(ds >= 0) || ds / dt > 7) continue;
+            const g = grade[i] ?? 0;
+            const da = typeof alt[i] === "number" && typeof alt[i - 1] === "number" ? alt[i]! - alt[i - 1]! : 0;
+            const bs = g >= 0.05 ? [up] : g <= -0.05 ? (g <= -0.1 ? [down, steepDown] : [down]) : Math.abs(g) < 0.03 ? [flat] : [];
+            for (const bk of bs) {
+              bk.secs += dt;
+              bk.m += ds;
+              if (da > 0) bk.gain += da;
+              else bk.loss -= da;
+              const h = hr[i];
+              if (typeof h === "number" && h >= 60) {
+                bk.hr += h;
+                bk.hrN++;
+              }
+            }
+          }
+          const out = (bk: Bucket, kind: "up" | "flat" | "down") =>
+            bk.secs >= 60
+              ? clean({
+                  min: round(bk.secs / 60, 0),
+                  km: round(bk.m / 1000, 1),
+                  vamMh: kind === "up" ? round((bk.gain / bk.secs) * 3600, 0) : undefined,
+                  descentMh: kind === "down" ? round((bk.loss / bk.secs) * 3600, 0) : undefined,
+                  pace: pace(bk.m / bk.secs),
+                  hr: bk.hrN ? round(bk.hr / bk.hrN, 0) : undefined,
+                })
+              : undefined;
+          return clean({ climbs: out(up, "up"), flat: out(flat, "flat"), descents: out(down, "down"), steepDescents: out(steepDown, "down") });
+        };
+        const climbProfile = {
+          whole: terrain(i0, i1),
+          firstHalf: terrain(i0, iMid),
+          secondHalf: terrain(iMid + 1, i1),
+          note: "climbs = grade >= +5% (vamMh = vertical metres per hour climbed), descents <= -5%, steepDescents <= -10%. Compare halves: a falling VAM or slower descents in the 2nd half = muscular fatigue; compare across weeks for progress.",
+        };
         const climb1 = h1.up + h1.down;
         const climb2 = h2.up + h2.down;
         const terrainComparable = Math.abs(climb1 - climb2) <= Math.max(100, 0.3 * Math.max(climb1, climb2));
@@ -586,6 +629,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           decouplingNote: terrainComparable
             ? "Pace:HR drift, positive = efficiency dropped in 2nd half. <5% good aerobic durability."
             : "Halves differ in climbing: raw decoupling is not meaningful here. Read gapDecouplingPct (grade-adjusted, approximate) and the HR on climbs in the blocks.",
+          climbProfile,
           blocks,
           sensor: clean({
             hrDropoutSecs: hrDropouts || undefined,
@@ -747,6 +791,120 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           typicalPace: pace(speed),
           rule: "No single run more than 10% longer than the longest run of the previous 30 days. Prescribe long runs as duration + D+ range with maxKm as the ceiling.",
           runs: rows.map((r) => clean(r as Json)),
+        });
+      },
+    );
+
+    // ---------- Coach memory (KV) ----------
+
+    const kv = () => (this.env as any).OAUTH_KV as KVNamespace;
+    const memKey = () => `coach:v1:${this.aid()}`;
+    type Note = { date: string; text: string; tags?: string[] };
+    const readNotes = async (): Promise<Note[]> => ((await kv().get(memKey(), "json").catch(() => null)) as Note[] | null) ?? [];
+
+    this.server.tool(
+      "coachLog",
+      "Coach memory: save a decision, an athlete feedback or a fact to remember across sessions (e.g. 'knee sore after downhill', 'tolerates 80 g/h', 'kept the Brittany week as planned'). Stored server-side, readable by every future session via coachNotes and coachSnapshot.",
+      {
+        text: z.string().max(500),
+        tags: z.array(z.string()).max(5).optional().describe("e.g. injury, nutrition, decision, feedback, race"),
+        date: z.string().optional().describe("YYYY-MM-DD, default today"),
+      },
+      async ({ text: t, tags, date }) => {
+        const notes = await readNotes();
+        notes.push(clean({ date: date ?? isoDate(new Date()), text: t, tags }) as Note);
+        const kept = notes.sort((a, b) => a.date.localeCompare(b.date)).slice(-300);
+        await kv().put(memKey(), JSON.stringify(kept));
+        return text({ saved: true, total: kept.length });
+      },
+    );
+
+    this.server.tool(
+      "coachNotes",
+      "Coach memory: read saved notes (decisions, athlete feedback, injuries, nutrition), newest first.",
+      {
+        limit: z.number().min(1).max(100).optional().describe("Default 20"),
+        tag: z.string().optional(),
+        sinceDays: z.number().optional().describe("Only notes from the last N days"),
+      },
+      async ({ limit = 20, tag, sinceDays }) => {
+        let notes = await readNotes();
+        if (tag) notes = notes.filter((n) => n.tags?.includes(tag));
+        if (sinceDays) notes = notes.filter((n) => n.date >= daysFromNow(-sinceDays));
+        return text(notes.reverse().slice(0, limit));
+      },
+    );
+
+    // ---------- One-call coaching snapshot ----------
+
+    this.server.tool(
+      "coachSnapshot",
+      "Start here. One call with everything a coach checks: readiness (HRV/RHR/sleep), fitness/fatigue/form, running tolerance and the max distance of the next run, planned vs done over the last 7 days (missed sessions, overshoots > +15%), short nights over 14 days, the next 3 days planned with a single-run spike check, and the latest coach notes.",
+      {},
+      async () => {
+        const today = isoDate(new Date());
+        const [wRows, acts, past, next, tol, notes] = await Promise.all([
+          this.icu(`/athlete/${this.aid()}/wellness?oldest=${daysFromNow(-60)}&newest=${today}`) as Promise<Json[]>,
+          this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-42)}&newest=${today}`) as Promise<Json[]>,
+          this.icu(`/athlete/${this.aid()}/events?oldest=${daysFromNow(-7)}&newest=${daysFromNow(-1)}`) as Promise<Json[]>,
+          this.icu(`/athlete/${this.aid()}/events?oldest=${today}&newest=${daysFromNow(3)}`) as Promise<Json[]>,
+          this.computeTolerance(2, 42).catch(() => ({}) as Json),
+          readNotes(),
+        ]);
+        const sorted = [...wRows].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        const ready = readiness(sorted.map((r) => ({ date: r.id, hrv: r.hrv, restingHR: r.restingHR, sleepSecs: r.sleepSecs, sleepScore: r.sleepScore })));
+        const last = sorted.filter((r) => typeof r.ctl === "number").pop() ?? {};
+
+        // Planned vs done, last 7 days.
+        const byId = new Map(acts.map((a) => [a.id, a]));
+        const compliance = past
+          .filter((e) => e.category === "WORKOUT")
+          .map((e) => {
+            const a = e.paired_activity_id ? byId.get(e.paired_activity_id) : undefined;
+            const pl = e.moving_time ?? 0;
+            const dn = a?.moving_time ?? 0;
+            const pct = a && pl > 0 ? Math.round((dn / pl - 1) * 100) : undefined;
+            return clean({
+              date: String(e.start_date_local).slice(0, 10),
+              name: e.name,
+              status: !a ? "missed or not paired" : pct !== undefined && pct > 15 ? "overshoot" : pct !== undefined && pct < -25 ? "shortened" : "done",
+              plannedMin: minutes(pl),
+              doneMin: a ? minutes(dn) : undefined,
+              diffPct: pct,
+            });
+          });
+        const unplanned = acts
+          .filter((a) => String(a.start_date_local).slice(0, 10) >= daysFromNow(-7) && !past.some((e) => e.paired_activity_id === a.id))
+          .map((a) => clean({ date: String(a.start_date_local).slice(0, 10), name: a.name, type: a.type, min: minutes(a.moving_time) }));
+
+        // Short nights.
+        const nights = sorted
+          .filter((r) => String(r.id) >= daysFromNow(-14) && typeof r.sleepSecs === "number")
+          .map((r) => ({ date: String(r.id), h: r.sleepSecs / 3600 }));
+        const short = nights.filter((n) => n.h < 5).map((n) => ({ date: n.date, h: round(n.h, 1), day: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date(`${n.date}T00:00:00Z`).getUTCDay()] }));
+
+        // Next 3 days + single-run check.
+        const speed = typicalRunSpeed(acts);
+        const done = acts.filter(isRun).map((a) => ({ date: String(a.start_date_local).slice(0, 10), km: (a.distance ?? 0) / 1000 }));
+        const plannedRuns = next
+          .filter((e) => e.category === "WORKOUT" && String(e.type).includes("Run") && !e.paired_activity_id)
+          .map((e) => ({ id: e.id, date: String(e.start_date_local).slice(0, 10), name: e.name, ...plannedKm(e, speed) }))
+          .filter((r) => r.km > 0);
+        const spikes = sessionSpikes(done, plannedRuns.map((r) => ({ ...r, estimated: r.estimated || undefined })));
+        const t = (tol as Json).today ?? {};
+
+        return text({
+          date: today,
+          readiness: { status: ready.status, flags: ready.flags, hrv: ready.hrv, restingHR: ready.restingHR, sleep: ready.sleep },
+          load: { ctl: round(last.ctl), atl: round(last.atl), form: round((last.ctl ?? 0) - (last.atl ?? 0)) },
+          runningTolerance: clean({ ratio: t.ratio, status: t.status, roomRealKmApprox: t.roomRealKmApprox, longestRun30dKm: t.longestRun30dKm, nextRunMaxKm: t.nextRunMaxKm }),
+          last7days: { compliance, unplanned },
+          shortNights14d: short,
+          next3days: next.map((e) => {
+            const sp = spikes.find((x) => x.id === e.id);
+            return clean({ ...compactEvent(e), km: sp ? sp.km : km(e.distance), kmEstimated: sp?.estimated, spike: sp && sp.status !== "ok" ? sp.status : undefined, maxKm: sp && "maxKm" in sp ? sp.maxKm : undefined });
+          }),
+          coachNotes: notes.slice(-8).reverse(),
         });
       },
     );

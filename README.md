@@ -62,6 +62,8 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 
 | Tool | What it does |
 | --- | --- |
+| `coachSnapshot` | Start here: readiness, fitness/fatigue/form, running tolerance and next-run max km, planned vs done over 7 days (missed, overshoot), short nights over 14 days, next 3 days with spike check, latest coach notes |
+| `coachLog` / `coachNotes` | Coach memory across sessions (decisions, feedback, injuries, nutrition), stored in KV |
 | `dailyBrief` | Today's recovery vs 7-day baseline, warning flags, last 7 days, next 3 days |
 | `getAthleteSettings` | Weight, max/threshold HR, threshold pace, HR and pace zones |
 | `getRecentActivities` | Recent training history (compact: km, pace, HR, D+, load, RPE) |
