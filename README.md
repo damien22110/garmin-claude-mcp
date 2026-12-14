@@ -67,6 +67,7 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `getRecentActivities` | Recent training history (compact: km, pace, HR, D+, load, RPE) |
 | `getActivity` | One activity with its laps/intervals |
 | `analyzeActivity` | Aerobic decoupling (1st vs 2nd half), 10-min blocks, sensor glitch detection |
+| `runningTolerance` | Open approximation of Garmin's Running Tolerance (FR970): impact km per run (speed, slope with descents weighing most, walking at half, running dynamics, weight), acute load vs a personal tolerance refreshed each Monday, km left this week. Model and coefficients in `src/tolerance.ts`; stream results cached in KV |
 | `getWellness` | Sleep, HRV, resting HR, weight, fitness/fatigue/form |
 | `logWeight` | Records body weight for a day |
 | `logWellness` | Records soreness, fatigue, stress, mood, motivation, injury, sleep quality, notes |

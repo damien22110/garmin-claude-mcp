@@ -3,6 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { COEF, impactFromStreams, impactFromSummary, loadSeries, median, status, type Impact, type RunRefs, type RunSummary } from "./tolerance";
 
 const BASE = "https://intervals.icu/api/v1";
 const DAY = 86400000;
@@ -366,6 +367,175 @@ export class MyMCP extends McpAgent<Env & Secrets> {
             hrP99: p99,
             gpsSpeedSpikes: speedSpikes || undefined,
             pausesOver10s: pauses || undefined,
+          }),
+        });
+      },
+    );
+
+    this.server.tool(
+      "runningTolerance",
+      "Running tolerance (open approximation of Garmin's Forerunner 970 feature): impact load of each run in 'impact km' (1 = 1 km easy on flat; weighted second by second by speed, slope with descents weighing most, walking at half, plus running dynamics and body weight), acute impact load (~7-day decay) vs a personal tolerance refreshed each Monday from ~6 weeks of history. Returns today's status, km left this week, a weekly table and recent runs.",
+      {
+        weeks: z.number().min(1).max(16).optional().describe("Weeks of history to report, default 6"),
+        detailDays: z
+          .number()
+          .min(0)
+          .max(120)
+          .optional()
+          .describe("Runs in the last N days are computed from second-by-second streams (default 42); older runs from activity totals"),
+      },
+      async ({ weeks = 6, detailDays = 42 }) => {
+        const seedDays = 42;
+        const today = isoDate(new Date());
+        const reportFrom = weekStart(daysFromNow(-(weeks - 1) * 7));
+        const from = isoDate(new Date(Date.parse(`${reportFrom}T00:00:00Z`) - seedDays * DAY));
+        const acts: Json[] = await this.icu(`/athlete/${this.aid()}/activities?oldest=${from}&newest=${today}`);
+        const runs = acts
+          .filter((a) => String(a.type).includes("Run") && a.type !== "VirtualRun" && (a.distance ?? 0) > 200)
+          .sort((a, b) => String(a.start_date_local).localeCompare(String(b.start_date_local)));
+        if (!runs.length) return text({ error: "No runs in the period" });
+
+        const summary = (a: Json): RunSummary => ({
+          distance: a.distance ?? 0,
+          movingTime: a.moving_time ?? 0,
+          gain: a.total_elevation_gain ?? undefined,
+          loss: a.total_elevation_loss ?? undefined,
+          vo: a.average_vertical_oscillation ?? undefined,
+          gct: a.average_stance_time ?? undefined,
+          weight: a.icu_weight ?? undefined,
+        });
+        const threshold = runs.map((a) => a.threshold_pace).filter((x) => typeof x === "number" && x > 1).pop() ?? 3.5;
+        const refs: RunRefs = {
+          vEasy: threshold * COEF.easyOfThreshold,
+          voRef: median(runs.map((a) => a.average_vertical_oscillation)),
+          gctRef: median(runs.map((a) => a.average_stance_time)),
+          weightRef: median(runs.map((a) => a.icu_weight)),
+        };
+
+        // Streams for recent runs, cached in KV (computed results only). Cap fresh fetches per call.
+        const kv = (this.env as any).OAUTH_KV as KVNamespace | undefined;
+        const detailFrom = daysFromNow(-detailDays);
+        const cacheKey = (a: Json) => `rt:v1:${this.aid()}:${a.id}:${Math.round(refs.vEasy * 100)}`;
+        let fetched = 0;
+        const MAX_FETCH = 25;
+        const impacts = new Map<string, Impact>();
+        const recent = runs.filter((a) => String(a.start_date_local).slice(0, 10) >= detailFrom);
+        await Promise.all(
+          recent.map(async (a) => {
+            const cached = await kv?.get(cacheKey(a), "json").catch(() => null);
+            if (cached) return impacts.set(a.id, cached as Impact);
+            if (fetched >= MAX_FETCH) return;
+            fetched++;
+            try {
+              const raw = await this.icu(
+                `/activity/${a.id}/streams?types=time,distance,velocity_smooth,altitude,fixed_altitude,cadence`,
+              );
+              const list = (Array.isArray(raw) ? raw : []) as Json[];
+              const get = (t: string) => list.find((s) => s.type === t)?.data as (number | null)[] | undefined;
+              const imp = impactFromStreams(
+                {
+                  time: get("time") ?? [],
+                  distance: get("distance"),
+                  velocity_smooth: get("velocity_smooth"),
+                  altitude: get("fixed_altitude") ?? get("altitude"),
+                  cadence: get("cadence"),
+                },
+                summary(a),
+                refs,
+              );
+              if (imp) {
+                impacts.set(a.id, imp);
+                await kv?.put(cacheKey(a), JSON.stringify(imp), { expirationTtl: 200 * 86400 }).catch(() => {});
+              }
+            } catch {
+              /* fall back to totals */
+            }
+          }),
+        );
+        for (const a of runs) {
+          if (!impacts.has(a.id)) {
+            const imp = impactFromSummary(summary(a), refs);
+            if (imp) impacts.set(a.id, imp);
+          }
+        }
+
+        const daily = new Map<string, { impactKm: number; km: number }>();
+        for (const a of runs) {
+          const imp = impacts.get(a.id);
+          if (!imp) continue;
+          const d = String(a.start_date_local).slice(0, 10);
+          const cur = daily.get(d) ?? { impactKm: 0, km: 0 };
+          daily.set(d, { impactKm: cur.impactKm + imp.impactKm, km: cur.km + imp.km });
+        }
+        const series = loadSeries(daily, from, today, seedDays).filter((r) => r.date >= reportFrom);
+        const now = series[series.length - 1];
+
+        // Average impact per real km over the last 4 weeks, to translate impact km into real km.
+        const last4 = series.filter((r) => r.date >= daysFromNow(-28));
+        const imp4 = last4.reduce((s, r) => s + r.impactKm, 0);
+        const km4 = last4.reduce((s, r) => s + r.km, 0);
+        const perKm = km4 > 0 ? imp4 / km4 : 1;
+        const room = now.tolerance - now.acute;
+
+        const weeksOut = new Map<string, Json>();
+        for (const r of series) {
+          const w = weekStart(r.date);
+          const row = weeksOut.get(w) ?? { week: w, km: 0, impactKm: 0, peakAcute: 0, tolerance: r.tolerance };
+          row.km += r.km;
+          row.impactKm += r.impactKm;
+          row.peakAcute = Math.max(row.peakAcute, r.acute);
+          weeksOut.set(w, row);
+        }
+
+        return text({
+          today: {
+            date: now.date,
+            acuteImpactKm: round(now.acute, 1),
+            toleranceKm: round(now.tolerance, 1),
+            ratio: round(now.acute / now.tolerance, 2),
+            status: status(now.acute / now.tolerance),
+            roomImpactKm: round(room, 1),
+            roomRealKmApprox: round(room / perKm, 1),
+            impactPerKm: round(perKm, 2),
+            chronicWeeklyImpactKm: round(now.chronic, 1),
+          },
+          weeks: [...weeksOut.values()].map((w) =>
+            clean({
+              week: w.week,
+              km: round(w.km, 1),
+              impactKm: round(w.impactKm, 1),
+              peakAcute: round(w.peakAcute, 1),
+              tolerance: round(w.tolerance, 1),
+              peakRatio: round(w.peakAcute / w.tolerance, 2),
+            }),
+          ),
+          runs: runs
+            .filter((a) => String(a.start_date_local).slice(0, 10) >= daysFromNow(-14))
+            .reverse()
+            .map((a) => {
+              const imp = impacts.get(a.id);
+              return clean({
+                id: a.id,
+                date: String(a.start_date_local).slice(0, 10),
+                type: a.type,
+                km: round(imp?.km, 1),
+                dplus: round(a.total_elevation_gain, 0),
+                dminus: round(a.total_elevation_loss, 0),
+                impactKm: round(imp?.impactKm, 1),
+                factor: round(imp?.factor, 2),
+                walkPct: imp?.walkPct || undefined,
+                steepDownhillKm: imp?.steepDownhillKm || undefined,
+                method: imp?.method,
+              });
+            }),
+          notes: clean({
+            model:
+              "Approximation, not Garmin's algorithm. 1 impact km = 1 km easy on flat. Tolerance = 1.3 x 6-week chronic load, refreshed Mondays.",
+            refs: { easyPace: pace(refs.vEasy), voRefMm: round(refs.voRef, 0), gctRefMs: round(refs.gctRef, 0), weightRefKg: refs.weightRef },
+            pendingStreams:
+              fetched >= MAX_FETCH && recent.some((a) => impacts.get(a.id)?.method === "summary")
+                ? "Some recent runs used totals; call again to refine"
+                : undefined,
           }),
         });
       },
