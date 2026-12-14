@@ -66,10 +66,11 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `getAthleteSettings` | Weight, max/threshold HR, threshold pace, HR and pace zones |
 | `getRecentActivities` | Recent training history (compact: km, pace, HR, D+, load, RPE) |
 | `getActivity` | One activity with its laps/intervals |
-| `analyzeActivity` | Aerobic decoupling (1st vs 2nd half), 10-min blocks, sensor glitch detection |
-| `runningTolerance` | Open approximation of Garmin's Running Tolerance (FR970): impact km per run (speed, slope with descents weighing most, walking at half, running dynamics, weight), acute load vs a personal tolerance refreshed each Monday, km left this week. Model and coefficients in `src/tolerance.ts`; stream results cached in KV |
+| `analyzeActivity` | Aerobic decoupling (1st vs 2nd half) on raw pace and on grade-adjusted pace (GAP), terrain check (are both halves comparable?), 10-min blocks with GAP and D+/D-, sensor glitch detection |
+| `runningTolerance` | Open approximation of Garmin's Running Tolerance (FR970): impact km per run (speed, slope with descents weighing most, walking at half, running dynamics, weight), acute load vs a personal tolerance refreshed each Monday, km left this week, longest run of the last 30 days and the max distance for the next run (+10%). Model and coefficients in `src/tolerance.ts`; stream results cached in KV |
 | `readiness` | HRV-guided readiness (7-day ln rMSSD vs 60-day normal range, HRV stability, resting HR, sleep): green / amber / red with reasons |
-| `nextWeekLoad` | Weekly load target for the next 7 days: CTL ramp solved from readiness, +20% spike cap, TSB floor, 3:1 recovery weeks, race taper, running-km cap from running tolerance, per-day split, Foster monotony/strain |
+| `nextWeekLoad` | Weekly load target for the next 7 days: CTL ramp solved from readiness (5/3/0, max 8), soft cap +30% vs recent build weeks (recovery weeks excluded), TSB floor, 3:1 recovery weeks, race taper, running-km cap (lower of running tolerance and +30%), long-run ceiling, per-day split, Foster monotony/strain |
+| `checkPlannedRuns` | Single-session spike check of the planned calendar: each planned run vs the longest run of the 30 days before it (+10% rule), with km estimated for duration-only workouts |
 | `predictRace` | Trail race time from your own long runs (ITRA effort-km, Riegel 1.10), cutoff margin, how far the race is beyond your longest run |
 | `getWellness` | Sleep, HRV, resting HR, weight, fitness/fatigue/form |
 | `logWeight` | Records body weight for a day |
@@ -77,13 +78,22 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `updateActivity` | Adds RPE, feel, name or notes to a completed activity |
 | `listUpcomingEvents` | Calendar over any date range, compact by default |
 | `getEvent` | Full description and steps of one planned event |
-| `weeklySummary` | Planned vs done per week (run km, hours, strength, D+, load) |
+| `weeklySummary` | Planned vs done per week (run km, hours, strength, D+, load); planned km of duration-only runs are estimated from your typical speed (`runKmEstimated`) |
 | `createWorkout` | Writes a structured workout, which syncs to Garmin |
 | `updateWorkout` | Edits an existing planned workout |
 | `bulkUpdateWorkouts` | Edits up to 50 planned workouts in one call |
 | `createEvents` | Creates up to 50 workouts, races or notes in one call |
 | `deleteEvent` | Removes a planned workout |
 | `deleteEvents` | Removes up to 50 events in one call |
+
+## Load rules and the evidence behind them
+
+- **Single run: max +10% vs the longest run of the last 30 days.** In 5,205 Garmin runners followed for 18 months (Frandsen et al., *BJSM* 2025;59:1203-1210), a run 10-30% longer than that reference raised the overuse-injury rate 1.64x, 30-100% 1.52x, over 100% 2.28x. It was the clearest load signal. Used by `checkPlannedRuns`, `runningTolerance` and `nextWeekLoad`.
+- **No week-vs-last-week spike limit.** The same study found no association between injury and week-to-week change or the acute:chronic ratio, and the ACWR itself has been strongly criticised (Impellizzeri et al., 2020-2021). The weekly cap is soft (+30%, the threshold from Nielsen et al. 2014 in novices) and compares with recent build weeks, so the week after a recovery week is not penalised.
+- **CTL ramp 3-5 points/week, never above 8** (Friel; Couzens).
+- **Running tolerance ratio 1 = acute:chronic 1.3**, the top of the classic 0.8-1.3 range: kept as a soft guard on impact (descents weigh most).
+- **HRV-guided readiness**: meta-analyses show small benefits over fixed plans, mainly fewer hard sessions on low-HRV days.
+- **Grade-adjusted pace** uses a heart-rate-shaped curve (easiest around -10%, steeper descents cost more again), not Minetti's metabolic curve, which overstates the downhill bonus.
 
 Read tools return a compact summary by default to keep responses small; pass `full: true` for the raw intervals.icu objects. Ranges accept `oldest` / `newest` (YYYY-MM-DD).
 

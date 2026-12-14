@@ -4,9 +4,14 @@
  * - readiness: HRV-guided training (Plews / Kiviniemi): 7-day rolling ln(rMSSD) vs a personal
  *   baseline with a smallest-worthwhile-change band (0.5 SD), plus resting HR and sleep.
  * - nextWeek: closed-loop weekly load target. Solves the CTL ramp (Banister / PMC, tau 42/7 d) for the
- *   daily load that reaches the ramp, capped by an acute spike limit, a form (TSB) floor, readiness,
- *   recovery-week cycling (3:1), race taper, and running tolerance. Foster monotony/strain on the
- *   proposed week.
+ *   daily load that reaches the ramp (3-5/week, max 8: Friel, Couzens), capped by a form (TSB) floor,
+ *   readiness, recovery-week cycling (3:1), race taper and running tolerance. Weekly volume is compared
+ *   with the average of recent BUILD weeks (recovery weeks excluded), not with last week: week-to-week
+ *   change and ACWR showed no association with injury in 5,205 Garmin runners (Frandsen et al., BJSM 2025).
+ *   Foster monotony/strain on the proposed week.
+ * - sessionSpikes: the single-session rule from the same study: a run more than 10% longer than the
+ *   longest run of the previous 30 days raises overuse-injury rate (HRR 1.64 for +10-30%, 1.52 for
+ *   +30-100%, 2.28 above +100%).
  * - predictRace: trail race time from the athlete's own long runs, in ITRA effort-km
  *   (km + D+/100), Riegel scaling with a trail exponent.
  */
@@ -158,7 +163,26 @@ export type NextWeekInput = {
   raceDate?: string;
   rampPerWeek?: number; // override CTL ramp target
   tsbFloor?: number; // default -30
+  completedRunKmWeeks?: number[]; // running km of the same completed weeks, oldest first
+  longestRun30dKm?: number; // longest single run of the last 30 days
 };
+
+/**
+ * Average of recent build weeks: weeks below 75% of the 6-week max (recovery weeks, holes) are dropped,
+ * then the last 3 kept weeks are averaged. So a week after a recovery week is compared with the weeks
+ * before the recovery, not with the recovery itself.
+ */
+export function buildBaseline(weeks: number[]) {
+  const w = weeks.slice(-6).filter((x) => x > 0);
+  if (!w.length) return undefined;
+  const max = Math.max(...w);
+  const kept = w.filter((x) => x >= 0.75 * max).slice(-3);
+  return kept.length ? mean(kept) : undefined;
+}
+
+export const WEEKLY_CAP = 1.3; // soft cap vs build baseline (Nielsen 2014: >30%/week was the risk signal)
+export const SESSION_CAP = 1.1; // single run vs longest run of the last 30 days (Frandsen 2025)
+export const MAX_RAMP = 8; // CTL points per week (Friel: 5-8 sustainable for most)
 
 // Share of the week per day (Mon..Sun): quality Tue/Thu, long run Sat, back-to-back Sun.
 const TEMPLATE = [0.05, 0.16, 0.11, 0.16, 0.05, 0.31, 0.16];
@@ -198,7 +222,7 @@ export function nextWeek(i: NextWeekInput) {
     reasons.push(threeBuild ? "3 building weeks in a row: recovery week (~65%) to absorb them." : "Readiness red: recovery week.");
   }
 
-  let ramp = i.rampPerWeek ?? (i.readiness === "green" ? 5 : i.readiness === "amber" ? 3 : 0);
+  let ramp = Math.min(i.rampPerWeek ?? (i.readiness === "green" ? 5 : i.readiness === "amber" ? 3 : 0), MAX_RAMP);
   if (i.toleranceRatio !== undefined && i.toleranceRatio > 1) {
     ramp = Math.min(ramp, 1.5);
     reasons.push("Running tolerance exceeded: ramp capped, add volume on the bike, not running.");
@@ -211,11 +235,14 @@ export function nextWeek(i: NextWeekInput) {
     const k7 = Math.pow(kC, 7);
     let d = (i.ctl + ramp - i.ctl * k7) / (1 - k7);
     reasons.push(`Build: target fitness (CTL) +${ramp}/week (${i.readiness} readiness).`);
-    // Spike cap: no more than +20% over last week (and at least the chronic level).
-    const cap = Math.max(1.2 * lastWeekLoad, chronicWeek) / 7;
-    if (d > cap) {
-      d = cap;
-      reasons.push("Capped at +20% vs last week (acute spike limit).");
+    // Soft weekly cap vs recent BUILD weeks (recovery weeks excluded), never vs last week alone.
+    const base = buildBaseline(i.completedWeeks);
+    if (base) {
+      const cap = Math.max(WEEKLY_CAP * base, chronicWeek) / 7;
+      if (d > cap) {
+        d = cap;
+        reasons.push(`Capped at +${Math.round((WEEKLY_CAP - 1) * 100)}% vs your recent build weeks (${Math.round(base)}/week, recovery weeks excluded).`);
+      }
     }
     // Form floor.
     const a7 = (dd: number) => i.atl * Math.pow(kA, 7) + dd * (1 - Math.pow(kA, 7));
@@ -238,7 +265,12 @@ export function nextWeek(i: NextWeekInput) {
     };
   });
 
-  const runKmCap = i.runToleranceKm && i.impactPerKm ? r1(i.runToleranceKm / i.impactPerKm, 0) : undefined;
+  const tolKm = i.runToleranceKm && i.impactPerKm ? i.runToleranceKm / i.impactPerKm : undefined;
+  const baseKm = i.completedRunKmWeeks ? buildBaseline(i.completedRunKmWeeks) : undefined;
+  const volKm = baseKm ? WEEKLY_CAP * baseKm : undefined;
+  const capKm = tolKm !== undefined && volKm !== undefined ? Math.min(tolKm, volKm) : (tolKm ?? volKm);
+  const runKmCap = capKm !== undefined ? r1(capKm, 0) : undefined;
+  const longRunMaxKm = i.longestRun30dKm ? r1(SESSION_CAP * i.longestRun30dKm, 1) : undefined;
 
   return {
     phase,
@@ -248,11 +280,73 @@ export function nextWeek(i: NextWeekInput) {
     changePct: lastWeekLoad > 0 ? Math.round((weekLoad / lastWeekLoad - 1) * 100) : undefined,
     projected: { ctl: r1(ctlEnd), atl: r1(atlEnd), form: r1(ctlEnd - atlEnd) },
     runKmCap,
-    runKmCapNote: runKmCap ? "Max running km this week from running tolerance; extra aerobic work goes on the bike." : undefined,
+    runKmCapNote: runKmCap
+      ? `Max running km this week: the lower of running tolerance (${tolKm ? Math.round(tolKm) : "n/a"} km) and +30% vs build weeks (${volKm ? Math.round(volKm) : "n/a"} km). Extra aerobic work goes on the bike or hiking.`
+      : undefined,
+    longRun: i.longestRun30dKm
+      ? {
+          longest30dKm: r1(i.longestRun30dKm, 1),
+          maxKm: longRunMaxKm,
+          note: "No single run more than 10% longer than the longest run of the last 30 days (Frandsen et al., BJSM 2025). Prescribe long runs as duration + D+ range with this km ceiling.",
+        }
+      : undefined,
     lastWeek: monotony(i.last7Loads),
     proposedWeek: { ...monotony(days.map((x) => x.load)), days },
     reasons,
   };
+}
+
+
+// ---------------- Single-session spikes (Frandsen et al., BJSM 2025) ----------------
+
+export type DatedRun = { date: string; km: number; id?: string | number; name?: string; estimated?: boolean };
+
+const spikeClass = (ratio: number) =>
+  ratio <= 1.1 ? "ok" : ratio <= 1.3 ? "small spike" : ratio <= 2 ? "moderate spike" : "large spike";
+const SPIKE_HRR: Record<string, number | undefined> = { "small spike": 1.64, "moderate spike": 1.52, "large spike": 2.28 };
+
+/**
+ * Checks each planned run against the longest run of the 30 days before it, counting completed runs and
+ * the planned runs that come before it (assumed done as planned).
+ */
+export function sessionSpikes(done: DatedRun[], planned: DatedRun[]) {
+  const all = [...done.map((r) => ({ ...r, planned: false })), ...planned.map((r) => ({ ...r, planned: true }))].sort((a, b) =>
+    a.date.localeCompare(b.date),
+  );
+  return planned
+    .slice()
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((p) => {
+      const prior = all.filter((r) => r.date < p.date && daysBetween(r.date, p.date) <= 30);
+      const ref = prior.length ? Math.max(...prior.map((r) => r.km)) : 0;
+      if (!ref) return { ...p, km: r1(p.km), refKm: undefined, status: "no reference run in the last 30 days" };
+      const ratio = p.km / ref;
+      const cls = spikeClass(ratio);
+      return {
+        ...p,
+        km: r1(p.km),
+        refKm: r1(ref),
+        ratio: r1(ratio, 2),
+        status: cls,
+        maxKm: r1(SESSION_CAP * ref),
+        injuryRateVsOk: SPIKE_HRR[cls],
+      };
+    });
+}
+
+// ---------------- Grade-adjusted pace ----------------
+
+/**
+ * Effort multiplier of running on a grade (rise/run) vs flat, for grade-adjusted pace.
+ * Uphill follows the shape of Strava's heart-rate-calibrated GAP (+10% ~ 1.39x, +20% ~ 1.86x);
+ * downhill is easiest around -10% (~0.85x) and gets harder again when steeper (braking), unlike
+ * Minetti's metabolic curve which overstates the downhill bonus for real runners.
+ */
+export function gapFactor(g: number) {
+  const x = Math.max(-0.35, Math.min(0.35, g));
+  if (x >= 0) return 1 + 3.5 * x + 4 * x * x;
+  if (x >= -0.1) return 1 + 1.5 * x;
+  return 0.85 + (-0.1 - x) * 1.5;
 }
 
 // ---------------- Race prediction ----------------
