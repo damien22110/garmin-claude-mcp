@@ -5,7 +5,8 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { gapFactor, nextWeek, predictRace, readiness, sessionSpikes, SESSION_CAP } from "./coach";
 import { buildCourse, elevationGain, lengthKm, parseCourse, thin, toGpx, type Pt } from "./courses";
-import { fillWellness, GarminPersonal } from "./garmin";
+import { climbBook, climbsOfRun, progressReport, strideFatigue, type ClimbRun } from "./form";
+import { DATASETS, fillWellness, GarminPersonal, type GarminDataset } from "./garmin";
 import { courseKey, RideWithGps, SETUP_HINT, syncCourses, type Route, type SyncState, type SyncStore } from "./ridewithgps";
 import { COEF, impactFromStreams, impactFromSummary, loadSeries, median, status, type Impact, type RunRefs, type RunSummary } from "./tolerance";
 
@@ -141,7 +142,7 @@ const range = {
 };
 
 export class MyMCP extends McpAgent<Env & Secrets> {
-  server = new McpServer({ name: "Intervals.icu", version: "2.6.0" });
+  server = new McpServer({ name: "Intervals.icu", version: "2.7.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -193,6 +194,27 @@ export class MyMCP extends McpAgent<Env & Secrets> {
     const rw = new RideWithGps(this.env);
     if (!rw.ready) throw new Error(SETUP_HINT);
     return rw;
+  }
+
+  /** Second-by-second streams of one activity, by type. `points` pairs the GPS track with its elevation. */
+  private async streams(activityId: string, types: string[]) {
+    const raw = await this.icu(`/activity/${encodeURIComponent(activityId)}/streams?types=${types.join(",")}`);
+    const all = (Array.isArray(raw) ? raw : []) as Json[];
+    const get = (...names: string[]) => (names.map((n) => all.find((x) => x.type === n)?.data).find((d) => d?.length) ?? []) as (number | null)[];
+    const altitude = get("fixed_altitude", "altitude");
+    const ll = all.find((x) => x.type === "latlng");
+    let e = 0;
+    // Either [lat, lng] pairs, or latitudes in data and longitudes in data2. `index` points back to the sample.
+    const points: Pt[] = [];
+    const index: number[] = [];
+    ((ll?.data ?? []) as any[]).forEach((v, i) => {
+      const [la, lo] = Array.isArray(v) ? v : [v, ll?.data2?.[i]];
+      e = altitude[i] ?? e;
+      if (typeof la !== "number" || typeof lo !== "number") return;
+      points.push([la, lo, e]);
+      index.push(i);
+    });
+    return { get, altitude, points, index };
   }
 
   /** Wellness rows from intervals.icu. Missing HRV, sleep or resting HR are filled from Garmin when the key is set. */
@@ -890,6 +912,11 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       {},
       async () => {
         const today = isoDate(new Date());
+        const garmin = this.garmin();
+        const ownDay =
+          garmin.ready && this.aid() === this.env.INTERVALS_ATHLETE_ID
+            ? garmin.days(daysFromNow(-1), today).then((g) => g[g.length - 1]).catch(() => undefined)
+            : Promise.resolve(undefined);
         const [wRows, acts, past, next, tol, notes] = await Promise.all([
           this.wellness(daysFromNow(-60), today),
           this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-42)}&newest=${today}`) as Promise<Json[]>,
@@ -944,6 +971,12 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           date: today,
           readiness: { status: ready.status, flags: ready.flags, hrv: ready.hrv, restingHR: ready.restingHR, sleep: ready.sleep },
           load: { ctl: round(last.ctl), atl: round(last.atl), form: round((last.ctl ?? 0) - (last.atl ?? 0)) },
+          garmin: await ownDay.then((g) => g && clean({ date: g.date, hrvStatus: g.hrvStatus, hrvNormal: g.hrvNormal, bodyBattery: g.bodyBattery, stress: g.stress, sleepNeedH: g.sleepNeedH, vo2max: g.vo2max })),
+          dataWarning:
+            this.aid() === this.env.INTERVALS_ATHLETE_ID &&
+            (sorted.slice(-4).every((r) => r.hrv == null) || (acts.length > 0 && !acts.some((a) => typeof a.average_heartrate === "number")))
+              ? "Garmin data looks missing: call checkSources before advising"
+              : undefined,
           runningTolerance: clean({ ratio: t.ratio, status: t.status, roomRealKmApprox: t.roomRealKmApprox, longestRun30dKm: t.longestRun30dKm, nextRunMaxKm: t.nextRunMaxKm }),
           last7days: { compliance, unplanned },
           shortNights14d: short,
@@ -953,6 +986,85 @@ export class MyMCP extends McpAgent<Env & Secrets> {
           }),
           coachNotes: notes.slice(-8).reverse(),
         });
+      },
+    );
+
+    // ---------- What the watch records every second ----------
+
+    this.server.tool(
+      "strideFatigue",
+      "Did the legs hold? Compares the first and last third of a run on the same terrain (flat, uphill, downhill): ground contact, vertical ratio, step length, cadence, power, heart rate and walking share, with contact time corrected for speed. Use after long runs and fatigue sessions.",
+      { activityId: z.string().describe("Activity id from getRecentActivities, e.g. i123456") },
+      async ({ activityId }) => {
+        const { get, altitude } = await this.streams(activityId, ["time", "distance", "altitude", "fixed_altitude", "velocity_smooth", "heartrate", "cadence", "watts", "stance_time", "vertical_ratio", "step_length"]);
+        const time = get("time");
+        if (!time.length) return text({ error: "No second-by-second data for this activity" });
+        return text(
+          strideFatigue({
+            time,
+            distance: get("distance"),
+            altitude,
+            speed: get("velocity_smooth"),
+            hr: get("heartrate"),
+            cadence: get("cadence"),
+            watts: get("watts"),
+            stance: get("stance_time"),
+            ratio: get("vertical_ratio"),
+            step: get("step_length"),
+          }),
+        );
+      },
+    );
+
+    this.server.tool(
+      "climbBook",
+      "Personal climb records without Strava: finds every climb of the recent hilly runs, groups the ones done several times and gives best, first and latest ascent (time, metres climbed per hour, heart rate, power) and whether efficiency improved. Also a way to find hills for sessions. The first call may cover only part of the period: call again to complete it.",
+      {
+        days: z.number().int().min(7).max(400).optional().describe("Days back, default 120"),
+        minTimes: z.number().int().min(1).max(20).optional().describe("Only climbs done at least this many times, default 2; use 1 to discover hills"),
+        limit: z.number().int().min(1).max(60).optional().describe("Default 20"),
+      },
+      async ({ days = 120, minTimes = 2, limit = 20 }) => {
+        const acts: Json[] = await this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-days)}&newest=${daysFromNow(0)}`);
+        const hilly = acts.filter((a) => isRun(a) && (a.total_elevation_gain ?? 0) >= 60 && !a.trainer);
+        const cache = (this.env as any).OAUTH_KV as KVNamespace;
+        const MAX_FETCH = 15;
+        let fetched = 0;
+        let pending = 0;
+        const all: ClimbRun[] = [];
+        for (const a of hilly) {
+          const key = `climbs:v1:${this.aid()}:${a.id}`;
+          let found = (await cache.get(key, "json").catch(() => null)) as ClimbRun[] | null;
+          if (!found) {
+            if (fetched >= MAX_FETCH) {
+              pending++;
+              continue;
+            }
+            fetched++;
+            const s = await this.streams(a.id, ["time", "latlng", "altitude", "fixed_altitude", "heartrate", "watts"]).catch(() => null);
+            if (!s) continue;
+            const pick = (v: (number | null)[]) => s.index.map((i) => v[i]);
+            const time = pick(s.get("time")).map((t) => t ?? 0);
+            found = s.points.length > 100 ? climbsOfRun(a.id, String(a.start_date_local).slice(0, 10), s.points, time, pick(s.get("heartrate")), pick(s.get("watts"))) : [];
+            await cache.put(key, JSON.stringify(found), { expirationTtl: 400 * 86400 }).catch(() => undefined);
+          }
+          all.push(...found);
+        }
+        const book = climbBook(all, minTimes);
+        return text({ hillyRuns: hilly.length - pending, pending: pending || undefined, climbs: book.length, book: book.slice(0, limit) });
+      },
+    );
+
+    this.server.tool(
+      "progress",
+      "Is the training working? Last block of weeks against the one before: easy pace at a fixed heart rate, ground contact and vertical ratio on easy runs, heart rate drop in one minute, km and D+ per week, longest run, time in zones. Answers 'am I improving' with the athlete's own data.",
+      {
+        weeks: z.number().int().min(2).max(12).optional().describe("Length of each block, default 4"),
+        refHr: z.number().int().min(100).max(180).optional().describe("Heart rate used to compare easy pace, default 140"),
+      },
+      async ({ weeks = 4, refHr }) => {
+        const acts: Json[] = await this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-weeks * 14 - 1)}&newest=${daysFromNow(0)}`);
+        return text(progressReport(acts, isoDate(new Date()), weeks * 7, refHr));
       },
     );
 
@@ -1057,17 +1169,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         if (Boolean(activityId) === Boolean(course)) throw new Error("Give activityId or course, not both");
         let base: Pt[];
         if (activityId) {
-          const raw = await this.icu(`/activity/${encodeURIComponent(activityId)}/streams?types=latlng,altitude,fixed_altitude`);
-          const streams = (Array.isArray(raw) ? raw : []) as Json[];
-          const ll = streams.find((x) => x.type === "latlng");
-          const alt = (streams.find((x) => x.type === "fixed_altitude") ?? streams.find((x) => x.type === "altitude"))?.data as (number | null)[] | undefined;
-          // Either [lat, lng] pairs, or latitudes in data and longitudes in data2.
-          const pairs: [number, number][] = ((ll?.data ?? []) as any[]).map((v, i) => (Array.isArray(v) ? [v[0], v[1]] : [v, ll?.data2?.[i]]));
-          let e = 0;
-          base = pairs.flatMap(([la, lo], i) => {
-            e = alt?.[i] ?? e;
-            return typeof la === "number" && typeof lo === "number" ? [[la, lo, e] as Pt] : [];
-          });
+          base = (await this.streams(activityId, ["latlng", "altitude", "fixed_altitude"])).points;
           if (base.length < 50) throw new Error("No GPS track for this activity");
         } else {
           const rw = this.rwgps();
@@ -1149,6 +1251,21 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       "Activities straight from Garmin with the values Garmin computes itself: training load, aerobic and anaerobic effect, impact load, grade-adjusted pace, body battery change, VO2max. Backup source if intervals.icu has no recent activity.",
       { days: z.number().int().min(1).max(90).optional().describe("Days back, default 14") },
       async ({ days = 14 }) => text(await ownerGarmin().activities(daysFromNow(-days), daysFromNow(0), Math.min(100, days * 3))),
+    );
+
+    this.server.tool(
+      "garminData",
+      `Any other dataset of Garmin's Personal API, as Garmin returns it: ${Object.keys(DATASETS).join(", ")}. Range datasets use from/to, single-day ones use 'to'. activity and activityWorkouts need activityId from garminActivities.`,
+      {
+        dataset: z.enum(Object.keys(DATASETS) as [GarminDataset, ...GarminDataset[]]),
+        from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD, default 7 days ago"),
+        to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD, default today"),
+        activityId: z.string().optional(),
+      },
+      async ({ dataset, from = daysFromNow(-7), to = daysFromNow(0), activityId }) => {
+        const out = JSON.stringify(await ownerGarmin().raw(dataset, from, to, activityId)) ?? "null";
+        return { content: [{ type: "text" as const, text: out.length > 60000 ? `${out.slice(0, 60000)}... (cut, ask for a shorter range)` : out }] };
+      },
     );
 
     this.server.tool(

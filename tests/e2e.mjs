@@ -40,8 +40,13 @@ async function outbound(req) {
         { id: 2, category: "WORKOUT", type: "Run", name: "EF 30' · 🗺️ Nowhere", start_date_local: `${day(3)}T00:00:00`, moving_time: 1800 },
         { id: 3, category: "NOTE", name: "🗺️ Not a session", start_date_local: `${day(3)}T00:00:00` },
       ]);
-    if (p.includes("/streams")) return json([{ type: "latlng", data: lat, data2: lng }, { type: "altitude", data: alt }]);
-    if (p.endsWith("/activities")) return json(withheld ? [{ id: "i9", start_date_local: `${day(-1)}T08:00:00` }] : [{ id: "i9", type: "Run", start_date_local: `${day(-1)}T08:00:00`, moving_time: 3600, distance: 10000, average_heartrate: 140, average_speed: 2.8 }]);
+    if (p.includes("/streams")) {
+      const n = lat.length;
+      const all = { time: lat.map((_, i) => i * 4), distance: lat.map((_, i) => i * 10), velocity_smooth: Array(n).fill(2.5), heartrate: Array(n).fill(150), cadence: Array(n).fill(80), watts: Array(n).fill(300), stance_time: Array(n).fill(280), vertical_ratio: Array(n).fill(8), step_length: Array(n).fill(950), altitude: alt };
+      const want = u.searchParams.get("types").split(",");
+      return json([...(want.includes("latlng") ? [{ type: "latlng", data: lat, data2: lng }] : []), ...Object.entries(all).filter(([k]) => want.includes(k)).map(([type, data]) => ({ type, data }))]);
+    }
+    if (p.endsWith("/activities")) return json(withheld ? [{ id: "i9", start_date_local: `${day(-1)}T08:00:00` }] : [{ id: "i9", type: "Run", start_date_local: `${day(-1)}T08:00:00`, moving_time: 3600, distance: 10000, total_elevation_gain: 120, average_heartrate: 140, average_speed: 2.8 }]);
     if (p.endsWith("/wellness")) return json([-3, -2, -1, 0].map((n) => ({ id: day(n), ctl: 50, atl: 55, hrv: withheld ? null : 60, sleepSecs: withheld ? null : 25200 })));
   }
   if (u.host === "ridewithgps.com") {
@@ -74,6 +79,9 @@ async function outbound(req) {
     if (p.includes("/hrv/daily/")) return json({ hrvSummaries: [-1, 0].map((n) => ({ calendarDate: day(n), lastNightAvg: 58, weeklyAvg: 57, status: "BALANCED", baseline: { balancedLow: 50, balancedUpper: 70 } })) });
     if (p.includes("dailySleepSummaries")) return json([{ calendarDate: day(0), sleepTimeSeconds: 27000, deepSleepSeconds: 3600, sleepScores: { overall: { value: 81 } } }]);
     if (p.includes("dailysummaries")) return json({ data: [{ calendarDate: day(0), heartRate: { restingValue: 47 }, bodyBattery: { minValue: 20, maxValue: 90 }, stress: { avgLevel: 25 } }] });
+    if (p.includes("/maxmet/")) return json([{ generic: { calendarDate: day(0), vo2MaxValue: 53 } }]);
+    if (p.includes("/weight/range/")) return json({ dailyWeightSummaries: [{ summaryDate: day(0), latestWeight: { weight: 102700, bodyFat: 17.2 } }] });
+    if (p.includes("/fitnessage/")) return json({ fitnessAge: 25 });
     if (p.includes("/activities/search/")) return json([{ activityId: 5, startTimeLocal: `${day(-1)} 08:00:00`, activityType: { typeKey: "trail_running" }, distance: 12000, duration: 4800, averageSpeed: 2.5, averageHR: 150, activityTrainingLoad: 180.4, impactLoad: 14.2 }]);
   }
   return json({ error: `unexpected ${req.method} ${req.url}` }, 500);
@@ -121,7 +129,7 @@ const step = (m) => console.log(`ok  ${m}`);
   const mf = start({});
   const { client, call } = await connect(mf);
   const names = (await client.listTools()).tools.map((t) => t.name);
-  for (const n of ["coachSnapshot", "createWorkout", "listCourses", "uploadCourse", "buildCourse", "syncCourses", "deleteCourse", "garminDays", "garminActivities", "checkSources"]) assert.ok(names.includes(n), n);
+  for (const n of ["coachSnapshot", "createWorkout", "listCourses", "uploadCourse", "buildCourse", "syncCourses", "deleteCourse", "garminDays", "garminActivities", "garminData", "strideFatigue", "climbBook", "progress", "checkSources"]) assert.ok(names.includes(n), n);
   assert.equal((await call("getWellness", { days: 3 })).length, 4);
   assert.match((await call("syncCourses")).error, /not set up/);
   assert.match((await call("garminDays")).error, /not set up/);
@@ -129,6 +137,14 @@ const step = (m) => console.log(`ok  ${m}`);
   assert.deepEqual([s.intervals.status, s.garmin.status, s.courses.status], ["ok", "not set up", "not set up"]);
   const b = await call("buildCourse", { name: "Ocean +8", activityId: "i9", targetDplus: 500, gpx: true });
   assert.ok(b.preview && b.gpx.startsWith("<?xml") && Math.abs(b.dplus - 500) < 45, JSON.stringify({ ...b, gpx: undefined }));
+  assert.ok((await call("strideFatigue", { activityId: "i9" })).error);
+  assert.equal((await call("climbBook", { minTimes: 1 })).climbs, 1);
+  const before = seen.length;
+  assert.equal((await call("climbBook", { minTimes: 1 })).climbs, 1);
+  assert.ok(!seen.slice(before).some((x) => x.includes("streams")), "climbs come from the cache the second time");
+  assert.match((await call("progress")).verdict, /not enough/);
+  const snap = await call("coachSnapshot");
+  assert.ok(snap.readiness && !snap.garmin && !snap.dataWarning, JSON.stringify(snap).slice(0, 300));
   assert.ok(!seen.some((x) => x.includes("ridewithgps") || x.includes("garmin.com")));
   const w = await mf.getWorker();
   assert.equal((await w.scheduled({ cron: "40 2 * * *" })).outcome, "ok");
@@ -171,6 +187,11 @@ const step = (m) => console.log(`ok  ${m}`);
 
   assert.equal((await call("garminDays", { days: 2 })).at(-1).hrvStatus, "BALANCED");
   assert.equal((await call("garminActivities"))[0].impactLoad, 14.2);
+  const last = (await call("garminDays", { days: 2 })).at(-1);
+  assert.deepEqual([last.vo2max, last.weightKg, last.bodyFatPct], [53, 102.7, 17.2]);
+  assert.equal((await call("garminData", { dataset: "fitnessAge" })).fitnessAge, 25);
+  assert.match((await call("garminData", { dataset: "activity" })).error, /activityId/);
+  assert.equal((await call("coachSnapshot")).garmin.hrvStatus, "BALANCED");
   withheld = true;
   const well = await call("getWellness", { days: 3 });
   assert.deepEqual([well.at(-1).hrv, well.at(-1).sleepH, well.at(-1).ctl], [58, 7.5, 50]);

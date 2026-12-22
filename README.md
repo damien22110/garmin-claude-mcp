@@ -95,8 +95,12 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `uploadCourse` | Sends a GPX (or `lat,lon,ele` lines) to the library, and to the watch with `pin` |
 | `syncCourses` | Pins the courses the coming sessions need and unpins finished ones. Also runs every night at 02:40 UTC |
 | `deleteCourse` | Deletes a course this server uploaded |
-| `garminDays` | HRV status and normal range, sleep stages, body battery, stress, straight from Garmin |
+| `garminDays` | HRV status and normal range, sleep stages and need, body battery, stress, VO2max, weight, calories, straight from Garmin |
 | `garminActivities` | Training load, training effect, impact load and GAP as computed by Garmin |
+| `garminData` | Any other dataset of Garmin's Personal API: SpO2, fitness age, heart rate zones, hydration, food, workout steps... |
+| `strideFatigue` | First vs last third of a run on the same terrain: ground contact (corrected for speed), vertical ratio, step length, power, heart rate, walking share |
+| `climbBook` | Personal climb records without Strava: best, first and latest ascent of every hill done several times |
+| `progress` | Last weeks vs the weeks before: easy pace at a fixed heart rate, stride, volume, D+, time in zones |
 | `checkSources` | Health check of intervals.icu, Garmin and Ride with GPS, with what to do if one fails |
 
 ## Optional: courses on the watch, without importing GPX files one by one
@@ -160,7 +164,7 @@ Then open Garmin Connect and check tomorrow's date.
 ## Tests
 
 ```bash
-npm test                                             # course geometry and sync rules
+npm test                                             # course geometry, sync rules, stride and climbs
 npx wrangler deploy --dry-run --outdir dist && node tests/e2e.mjs   # whole server, offline, with fake services
 ```
 
