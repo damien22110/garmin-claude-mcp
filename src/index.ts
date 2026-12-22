@@ -4,6 +4,9 @@ import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { gapFactor, nextWeek, predictRace, readiness, sessionSpikes, SESSION_CAP } from "./coach";
+import { buildCourse, elevationGain, lengthKm, parseCourse, thin, toGpx, type Pt } from "./courses";
+import { fillWellness, GarminPersonal } from "./garmin";
+import { courseKey, RideWithGps, SETUP_HINT, syncCourses, type Route, type SyncState, type SyncStore } from "./ridewithgps";
 import { COEF, impactFromStreams, impactFromSummary, loadSeries, median, status, type Impact, type RunRefs, type RunSummary } from "./tolerance";
 
 const BASE = "https://intervals.icu/api/v1";
@@ -16,6 +19,11 @@ type Secrets = {
   MCP_PASSWORD: string;
   /** Optional JSON map of coached athletes, e.g. {"hugo":"i123456"}. They must accept you as coach on intervals.icu. */
   ATHLETES?: string;
+  /** Optional, courses to the watch: API key and auth token from https://ridewithgps.com/api/api_clients */
+  RWGPS_API_KEY?: string;
+  RWGPS_AUTH_TOKEN?: string;
+  /** Optional, direct read of Garmin data: key from https://connect.garmin.com/app/settings/personalApiToken */
+  GARMIN_PERSONAL_API_KEY?: string;
 };
 
 // Athlete id for the tool call in progress (per call, safe with concurrent calls).
@@ -116,13 +124,24 @@ const longestRun30d = (acts: Json[], date: string) => {
   return km.length ? Math.max(...km) : undefined;
 };
 
+const plannedSessions = (evs: Json[]) =>
+  evs
+    .filter((e) => e.category === "WORKOUT" && !e.paired_activity_id)
+    .map((e) => ({ date: String(e.start_date_local).slice(0, 10), name: String(e.name ?? "") }));
+
+/** Which courses this server uploaded, and the result of the last sync. */
+const courseStore = (env: any): SyncStore => ({
+  get: async () => ((await env.OAUTH_KV.get("courses:v1", "json").catch(() => null)) as SyncState | null) ?? { uploaded: {} },
+  put: (s) => env.OAUTH_KV.put("courses:v1", JSON.stringify(s)),
+});
+
 const range = {
   oldest: z.string().optional().describe("YYYY-MM-DD, inclusive"),
   newest: z.string().optional().describe("YYYY-MM-DD, inclusive"),
 };
 
 export class MyMCP extends McpAgent<Env & Secrets> {
-  server = new McpServer({ name: "Intervals.icu", version: "2.5.0" });
+  server = new McpServer({ name: "Intervals.icu", version: "2.6.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -164,6 +183,34 @@ export class MyMCP extends McpAgent<Env & Secrets> {
 
   private aid() {
     return currentAthlete.getStore() ?? this.env.INTERVALS_ATHLETE_ID;
+  }
+
+  private garmin = () => new GarminPersonal(this.env.GARMIN_PERSONAL_API_KEY);
+
+  /** Ride with GPS belongs to the owner: a coached athlete's calendar must never reach the owner's watch. */
+  private rwgps() {
+    if (this.aid() !== this.env.INTERVALS_ATHLETE_ID) throw new Error("Courses are only available for the owner of this server");
+    const rw = new RideWithGps(this.env);
+    if (!rw.ready) throw new Error(SETUP_HINT);
+    return rw;
+  }
+
+  /** Wellness rows from intervals.icu. Missing HRV, sleep or resting HR are filled from Garmin when the key is set. */
+  private async wellness(from: string, to?: string): Promise<Json[]> {
+    const rows: Json[] = await this.icu(`/athlete/${this.aid()}/wellness?oldest=${from}${to ? `&newest=${to}` : ""}`);
+    const garmin = this.garmin();
+    if (this.aid() !== this.env.INTERVALS_ATHLETE_ID || !garmin.ready) return rows;
+    // Only the recent past matters for coaching, and Garmin ranges stay small. Skip the call when nothing is missing.
+    const start = from > daysFromNow(-60) ? from : daysFromNow(-60);
+    const end = to && to < daysFromNow(0) ? to : daysFromNow(0);
+    if (start > end) return rows;
+    const complete = rows.filter((r) => String(r.id) >= start && String(r.id) <= end && r.hrv != null && r.sleepSecs != null).length;
+    const expected = Math.round((Date.parse(end) - Date.parse(start)) / DAY) + 1;
+    if (complete >= expected) return rows;
+    return garmin
+      .days(start, end)
+      .then((g) => fillWellness(rows, g))
+      .catch(() => rows);
   }
 
   private updateBody(u: { date?: string; name?: string; type?: string; description?: string }) {
@@ -665,7 +712,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       "HRV-guided readiness for today (Plews/Kiviniemi method): 7-day rolling ln(rMSSD) vs your 60-day normal range, HRV stability, resting HR and sleep. Returns green (push), amber (as planned), red (easy/rest) with the reasons.",
       {},
       async () => {
-        const rows: Json[] = await this.icu(`/athlete/${this.aid()}/wellness?oldest=${daysFromNow(-60)}&newest=${daysFromNow(0)}`);
+        const rows: Json[] = await this.wellness(daysFromNow(-60), daysFromNow(0));
         return text(readiness(rows.map((r) => ({ date: r.id, hrv: r.hrv, restingHR: r.restingHR, sleepSecs: r.sleepSecs, sleepScore: r.sleepScore }))));
       },
     );
@@ -680,7 +727,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       async ({ raceDate, rampPerWeek }) => {
         const today = isoDate(new Date());
         const [wRows, acts, tol, races] = await Promise.all([
-          this.icu(`/athlete/${this.aid()}/wellness?oldest=${daysFromNow(-60)}&newest=${today}`) as Promise<Json[]>,
+          this.wellness(daysFromNow(-60), today),
           this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-49)}&newest=${today}`) as Promise<Json[]>,
           this.computeTolerance(2, 42).catch(() => ({}) as Json),
           raceDate
@@ -844,7 +891,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       async () => {
         const today = isoDate(new Date());
         const [wRows, acts, past, next, tol, notes] = await Promise.all([
-          this.icu(`/athlete/${this.aid()}/wellness?oldest=${daysFromNow(-60)}&newest=${today}`) as Promise<Json[]>,
+          this.wellness(daysFromNow(-60), today),
           this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-42)}&newest=${today}`) as Promise<Json[]>,
           this.icu(`/athlete/${this.aid()}/events?oldest=${daysFromNow(-7)}&newest=${daysFromNow(-1)}`) as Promise<Json[]>,
           this.icu(`/athlete/${this.aid()}/events?oldest=${today}&newest=${daysFromNow(3)}`) as Promise<Json[]>,
@@ -909,6 +956,245 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       },
     );
 
+    // ---------- Courses: from an idea to the watch ----------
+
+    /** Upload under a name, reusing the existing course unless `replace` is set. Old copies are deleted only if this server made them. */
+    const saveCourse = async (rw: RideWithGps, name: string, points: Pt[], o: { pin?: boolean; replace?: boolean; note?: string }) => {
+      const store = courseStore(this.env);
+      const same = (await rw.routes()).filter((r) => courseKey(r.name) === courseKey(name));
+      if (same.length && !o.replace) {
+        if (o.pin) await rw.pin([same[0].id]);
+        return { status: "already in the library", ...same[0], pinned: o.pin || undefined, hint: "Pass replace=true to send a new version" };
+      }
+      const route = await rw.upload(name, toGpx(name, thin(points)), o.note);
+      const state = await store.get();
+      state.uploaded[String(route.id)] = name;
+      const removed: number[] = [];
+      for (const old of same)
+        if (state.uploaded[String(old.id)] !== undefined) {
+          await rw.remove(old.id);
+          delete state.uploaded[String(old.id)];
+          removed.push(old.id);
+        }
+      await store.put(state);
+      if (o.pin) await rw.pin([route.id]);
+      return clean({
+        status: "uploaded",
+        id: route.id,
+        name,
+        km: round(lengthKm(points)),
+        dplus: round(elevationGain(points), 0),
+        pinned: o.pin || undefined,
+        replaced: removed.length ? removed : undefined,
+        next: o.pin ? "Pinned: Garmin Connect receives it, then the watch at its next sync" : "In the library: syncCourses pins it when the calendar needs it",
+      });
+    };
+
+    const findRoute = async (rw: RideWithGps, course: string): Promise<Route> => {
+      const all = await rw.routes();
+      const hit = all.find((r) => String(r.id) === course || courseKey(r.name) === courseKey(course));
+      if (!hit) throw new Error(`No course "${course}". Known: ${all.slice(0, 60).map((r) => r.name).join(", ") || "(none)"}`);
+      return hit;
+    };
+
+    this.server.tool(
+      "listCourses",
+      "Courses in the owner's Ride with GPS library, with km, D+ and which ones are pinned (sent to the watch). Give km and/or dplus to rank them by fit with a session, or search to filter by name.",
+      {
+        search: z.string().optional().describe("Part of the name, e.g. Bures"),
+        km: z.number().positive().optional().describe("Wanted distance"),
+        dplus: z.number().min(0).optional().describe("Wanted elevation gain, m"),
+        limit: z.number().int().min(1).max(200).optional().describe("Default 50"),
+      },
+      async ({ search, km: wantKm, dplus, limit = 50 }) => {
+        const rw = this.rwgps();
+        const [all, pinned] = await Promise.all([rw.routes(), rw.pinned()]);
+        const pins = new Set(pinned.map((r) => r.id));
+        let rows = search ? all.filter((r) => courseKey(r.name).includes(courseKey(search))) : all;
+        const gap = (r: Route) =>
+          (wantKm ? Math.abs((r.km ?? 0) - wantKm) / wantKm : 0) + (dplus !== undefined ? Math.abs((r.dplus ?? 0) - dplus) / Math.max(100, dplus) : 0);
+        if (wantKm || dplus !== undefined) rows = [...rows].sort((a, b) => gap(a) - gap(b));
+        return text({
+          total: rows.length,
+          courses: rows.slice(0, limit).map((r) => clean({ id: r.id, name: r.name, km: r.km, dplus: r.dplus, pinned: pins.has(r.id) || undefined, visibility: r.visibility === "private" ? undefined : r.visibility })),
+          hint: rows.length && (wantKm || dplus !== undefined) && gap(rows[0]) > 0.3 ? "Nothing close: use buildCourse to make one" : undefined,
+        });
+      },
+    );
+
+    this.server.tool(
+      "uploadCourse",
+      "Send one course to the owner's Ride with GPS library, from a GPX or from 'lat,lon,ele' lines (shorter). With pin=true it goes to Garmin Connect and the watch right away; otherwise syncCourses pins it when a session needs it. Name it exactly as in the session title, after the map emoji.",
+      {
+        name: z.string().min(1).max(40).describe("Short name shown on the watch, e.g. '0901 Bures +10'"),
+        content: z.string().min(20).describe("GPX document, or one 'lat,lon,ele' per line"),
+        pin: z.boolean().optional().describe("Send to the watch now, default false"),
+        replace: z.boolean().optional().describe("Replace the course of the same name, default false"),
+      },
+      async ({ name, content, pin, replace }) => {
+        const rw = this.rwgps();
+        return text(await saveCourse(rw, name, parseCourse(content), { pin, replace }));
+      },
+    );
+
+    this.server.tool(
+      "buildCourse",
+      "Make a course for a session from ground the runner already knows: take a past run (activityId) or a library course, and repeat its best climb until the wanted D+ is reached, within maxKm. Returns km, D+, the climb used and the other climbs. Preview by default; pass save=true to put it in the library, pin=true to also send it to the watch.",
+      {
+        name: z.string().min(1).max(40).describe("Short name shown on the watch"),
+        activityId: z.string().optional().describe("Past activity to start from, e.g. i123456"),
+        course: z.string().optional().describe("Or a library course, by name or id"),
+        targetDplus: z.number().min(0).max(5000).optional().describe("Wanted total elevation gain, m"),
+        maxKm: z.number().positive().max(120).optional().describe("Distance not to exceed"),
+        reps: z.number().int().min(0).max(60).optional().describe("Extra repeats, instead of targetDplus"),
+        climbIndex: z.number().int().min(0).optional().describe("Which climb to repeat, from the list returned by the preview"),
+        save: z.boolean().optional(),
+        pin: z.boolean().optional(),
+        replace: z.boolean().optional(),
+        gpx: z.boolean().optional().describe("Also return the GPX text, to hand the file over without Ride with GPS"),
+      },
+      async ({ name, activityId, course, targetDplus, maxKm, reps, climbIndex, save, pin, replace, gpx }) => {
+        if (Boolean(activityId) === Boolean(course)) throw new Error("Give activityId or course, not both");
+        let base: Pt[];
+        if (activityId) {
+          const raw = await this.icu(`/activity/${encodeURIComponent(activityId)}/streams?types=latlng,altitude,fixed_altitude`);
+          const streams = (Array.isArray(raw) ? raw : []) as Json[];
+          const ll = streams.find((x) => x.type === "latlng");
+          const alt = (streams.find((x) => x.type === "fixed_altitude") ?? streams.find((x) => x.type === "altitude"))?.data as (number | null)[] | undefined;
+          // Either [lat, lng] pairs, or latitudes in data and longitudes in data2.
+          const pairs: [number, number][] = ((ll?.data ?? []) as any[]).map((v, i) => (Array.isArray(v) ? [v[0], v[1]] : [v, ll?.data2?.[i]]));
+          let e = 0;
+          base = pairs.flatMap(([la, lo], i) => {
+            e = alt?.[i] ?? e;
+            return typeof la === "number" && typeof lo === "number" ? [[la, lo, e] as Pt] : [];
+          });
+          if (base.length < 50) throw new Error("No GPS track for this activity");
+        } else {
+          const rw = this.rwgps();
+          base = (await rw.track((await findRoute(rw, course!)).id)).points;
+          if (base.length < 2) throw new Error("This course has no track points");
+        }
+        const built = buildCourse(thin(base, 8), { targetDplus, maxKm, reps, climbIndex });
+        const info = clean({
+          name,
+          km: round(built.km),
+          dplus: round(built.dplus, 0),
+          base: { km: round(built.baseKm), dplus: round(built.baseDplus, 0) },
+          reps: built.reps || undefined,
+          climb: built.climb && { atKm: round(built.climb.startKm), m: Math.round(built.climb.m), gain: Math.round(built.climb.gain), grade: round(built.climb.grade) },
+          climbs: built.climbs.slice(0, 6).map((c, i) => ({ index: i, atKm: round(c.startKm), m: Math.round(c.m), gain: Math.round(c.gain), grade: round(c.grade) })),
+          warning: built.loop
+            ? targetDplus !== undefined && built.dplus < targetDplus * 0.9
+              ? "D+ target not reached within maxKm"
+              : undefined
+            : `Not a loop: it ends ${Math.round(built.gapM)} m from the start`,
+          gpx: gpx ? toGpx(name, thin(built.points)) : undefined,
+        });
+        if (!save && !pin) return text({ preview: true, ...info });
+        const note = built.reps ? `${built.reps} extra repeats of the ${Math.round(built.climb!.m)} m climb at km ${round(built.climb!.startKm)}` : undefined;
+        return text({ ...info, saved: await saveCourse(this.rwgps(), name, built.points, { pin, replace, note }) });
+      },
+    );
+
+    this.server.tool(
+      "syncCourses",
+      "Send to the watch the courses of the coming sessions. Reads the calendar, takes the course name after the map emoji in each title, pins the matching library courses (soonest on top) and unpins the ones this server uploaded that are over. Reports courses named in the calendar but missing from the library. Also runs by itself every night.",
+      {
+        days: z.number().int().min(1).max(30).optional().describe("Days ahead, default 8"),
+        tidy: z.boolean().optional().describe("Unpin past courses, default true"),
+        dryRun: z.boolean().optional().describe("Report only, change nothing"),
+      },
+      async ({ days = 8, tidy, dryRun }) => {
+        const rw = this.rwgps();
+        const evs: Json[] = await this.icu(`/athlete/${this.aid()}/events?oldest=${daysFromNow(0)}&newest=${daysFromNow(days)}`);
+        return text(await syncCourses(rw, plannedSessions(evs), courseStore(this.env), { tidy, dryRun }));
+      },
+    );
+
+    this.server.tool(
+      "deleteCourse",
+      "Delete a course from the library. Only courses uploaded by this server can be deleted.",
+      { course: z.string().describe("Name or id") },
+      async ({ course }) => {
+        const rw = this.rwgps();
+        const store = courseStore(this.env);
+        const [route, state] = await Promise.all([findRoute(rw, course), store.get()]);
+        if (state.uploaded[String(route.id)] === undefined) throw new Error("This course was not uploaded by this server: delete it on ridewithgps.com");
+        await rw.remove(route.id);
+        delete state.uploaded[String(route.id)];
+        await store.put(state);
+        return text({ deleted: route.name });
+      },
+    );
+
+    // ---------- Garmin, read directly ----------
+
+    const ownerGarmin = () => {
+      if (this.aid() !== this.env.INTERVALS_ATHLETE_ID) throw new Error("Direct Garmin data is only available for the owner of this server");
+      return this.garmin();
+    };
+
+    this.server.tool(
+      "garminDays",
+      "Daily values straight from Garmin: overnight HRV with Garmin's own status and normal range, sleep stages and score, resting HR, body battery (min, max), stress. More detail than getWellness, and independent from intervals.icu.",
+      { days: z.number().int().min(1).max(60).optional().describe("Days back, default 7") },
+      async ({ days = 7 }) => {
+        const rows = await ownerGarmin().days(daysFromNow(-days), daysFromNow(0));
+        return text(rows.map(({ sleepSecs, ...r }) => clean({ ...r, sleepH: round(typeof sleepSecs === "number" ? sleepSecs / 3600 : undefined, 1) })));
+      },
+    );
+
+    this.server.tool(
+      "garminActivities",
+      "Activities straight from Garmin with the values Garmin computes itself: training load, aerobic and anaerobic effect, impact load, grade-adjusted pace, body battery change, VO2max. Backup source if intervals.icu has no recent activity.",
+      { days: z.number().int().min(1).max(90).optional().describe("Days back, default 14") },
+      async ({ days = 14 }) => text(await ownerGarmin().activities(daysFromNow(-days), daysFromNow(0), Math.min(100, days * 3))),
+    );
+
+    this.server.tool(
+      "checkSources",
+      "Health check of every data source: is intervals.icu still delivering recent runs, heart rate and HRV, does the Garmin key work, are courses reaching Ride with GPS. Returns what to do when something is wrong. Use it when data looks empty or old.",
+      {},
+      async () => {
+        const failed = (e: unknown) => ({ status: "error", detail: String(e).slice(0, 200) });
+        const actions: string[] = [];
+        const icu = async () => {
+          const [acts, well]: Json[][] = await Promise.all([
+            this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-14)}&newest=${daysFromNow(0)}`),
+            this.icu(`/athlete/${this.aid()}/wellness?oldest=${daysFromNow(-7)}&newest=${daysFromNow(0)}`),
+          ]);
+          const day = (x?: Json) => String(x?.start_date_local ?? "").slice(0, 10) || undefined;
+          const full = acts.filter((a) => typeof a.moving_time === "number" && typeof a.average_heartrate === "number");
+          const lastHrv = well.filter((w) => w.hrv != null).map((w) => String(w.id)).sort().pop();
+          const lastRun = full.map(day).sort().pop();
+          const ok = Boolean(lastRun) && Boolean(lastHrv && lastHrv >= daysFromNow(-3));
+          if (!ok) actions.push("intervals.icu no longer gives complete Garmin data: use garminDays and garminActivities, and check the Garmin link in intervals.icu settings");
+          return clean({ status: ok ? "ok" : "incomplete", activities14d: acts.length, withHeartRate: full.length, lastActivity: lastRun, lastHrv });
+        };
+        const owner = this.aid() === this.env.INTERVALS_ATHLETE_ID;
+        const garmin = async () => {
+          const g = this.garmin();
+          if (!g.ready) return { status: "not set up", role: "backup if intervals.icu has to stop sharing Garmin data" };
+          const rows = await g.days(daysFromNow(-3), daysFromNow(0));
+          return clean({ status: rows.some((r) => r.hrv !== undefined) ? "ok" : "no recent HRV", lastDay: rows[rows.length - 1]?.date });
+        };
+        const courses = async () => {
+          const rw = new RideWithGps(this.env);
+          if (!rw.ready) return { status: "not set up", role: "sends courses to the watch" };
+          const [routes, pinned, state] = await Promise.all([rw.routes(), rw.pinned(), courseStore(this.env).get()]);
+          const open = routes.filter((r) => r.visibility && r.visibility !== "private").length;
+          if (open) actions.push(`${open} Ride with GPS routes are not private although they may start at home: set the default route privacy to private`);
+          return clean({ status: "ok", library: routes.length, pinned: pinned.map((r) => r.name), lastSync: state.last });
+        };
+        const [a, b, c] = await Promise.all([
+          icu().catch(failed),
+          owner ? garmin().catch(failed) : undefined,
+          owner ? courses().catch(failed) : undefined,
+        ]);
+        return text(clean({ intervals: a, garmin: b, courses: c, actions: actions.length ? actions : undefined }));
+      },
+    );
+
     // ---------- Wellness ----------
 
     this.server.tool(
@@ -921,8 +1207,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       },
       async ({ days = 7, oldest, newest, full }) => {
         const from = oldest ?? daysFromNow(-days);
-        const q = `oldest=${from}${newest ? `&newest=${newest}` : ""}`;
-        const data: Json[] = await this.icu(`/athlete/${this.aid()}/wellness?${q}`);
+        const data = await this.wellness(from, newest);
         return text(full ? data : data.map(compactWellness));
       },
     );
@@ -1046,7 +1331,7 @@ export class MyMCP extends McpAgent<Env & Secrets> {
       async () => {
         const today = isoDate(new Date());
         const [well, acts, evs]: Json[][] = await Promise.all([
-          this.icu(`/athlete/${this.aid()}/wellness?oldest=${daysFromNow(-7)}&newest=${today}`),
+          this.wellness(daysFromNow(-7), today),
           this.icu(`/athlete/${this.aid()}/activities?oldest=${daysFromNow(-7)}`),
           this.icu(`/athlete/${this.aid()}/events?oldest=${today}&newest=${daysFromNow(3)}`),
         ]);
@@ -1356,7 +1641,7 @@ const defaultHandler = {
   },
 };
 
-export default new OAuthProvider({
+const provider = new OAuthProvider({
   apiRoute: "/mcp",
   apiHandler: MyMCP.serve("/mcp") as any,
   defaultHandler: defaultHandler as any,
@@ -1364,3 +1649,21 @@ export default new OAuthProvider({
   tokenEndpoint: "/token",
   clientRegistrationEndpoint: "/register",
 });
+
+/** Every night: pin the courses of the next days, so the watch has them without asking anyone. */
+async function nightlyCourses(env: Env & Secrets) {
+  const rw = new RideWithGps(env);
+  if (!rw.ready) return;
+  const id = env.INTERVALS_ATHLETE_ID;
+  const res = await fetch(`${BASE}/athlete/${id}/events?oldest=${daysFromNow(0)}&newest=${daysFromNow(8)}`, {
+    headers: { Authorization: `Basic ${btoa(`API_KEY:${env.INTERVALS_API_KEY}`)}` },
+  });
+  if (!res.ok) throw new Error(`intervals.icu ${res.status}`);
+  const report = await syncCourses(rw, plannedSessions((await res.json()) as Json[]), courseStore(env));
+  console.log("courses", report.ready.length, "ready,", report.missing.length, "missing,", report.unpinned.length, "unpinned");
+}
+
+export default {
+  fetch: (request: Request, env: any, ctx: ExecutionContext) => provider.fetch(request, env, ctx),
+  scheduled: (_c: ScheduledController, env: any, ctx: ExecutionContext) => ctx.waitUntil(nightlyCourses(env)),
+};

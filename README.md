@@ -8,9 +8,11 @@ Claude reads your recent activities and wellness data, designs a workout, and wr
 
 ## Why it works this way
 
-Garmin's developer API is closed to individuals. Applications are approved for companies, and the program is currently suspended to new applicants. Unofficial libraries that log in with your Garmin password exist, but Garmin has broken them before by changing its auth flow.
+Garmin's API for sending workouts and courses is reserved for organisations. Since October 2026 individuals can create a personal key, but it only reads. Unofficial libraries that log in with your Garmin password exist, but Garmin has broken them before by changing its auth flow.
 
 Intervals.icu has an official Garmin partnership that predates the program closing. It already syncs both directions, including pushing planned workouts to your watch. It also has a documented API with a personal key. So Claude talks to intervals.icu, and intervals.icu talks to Garmin. Your Garmin password never leaves Garmin.
+
+Two optional additions follow the same rule: courses go through Ride with GPS, another Garmin partner, and your own Garmin data can be read directly with Garmin's personal key.
 
 ## What you need
 
@@ -88,6 +90,30 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 | `deleteEvent` | Removes a planned workout |
 | `deleteEvents` | Removes up to 50 events in one call |
 
+| `listCourses` | Courses in your Ride with GPS library, ranked by fit with a wanted distance and D+ |
+| `buildCourse` | Makes a course from ground you already know: takes a past run or a library course and repeats its best climb until the wanted D+ is reached, within a maximum distance |
+| `uploadCourse` | Sends a GPX (or `lat,lon,ele` lines) to the library, and to the watch with `pin` |
+| `syncCourses` | Pins the courses the coming sessions need and unpins finished ones. Also runs every night at 02:40 UTC |
+| `deleteCourse` | Deletes a course this server uploaded |
+| `garminDays` | HRV status and normal range, sleep stages, body battery, stress, straight from Garmin |
+| `garminActivities` | Training load, training effect, impact load and GAP as computed by Garmin |
+| `checkSources` | Health check of intervals.icu, Garmin and Ride with GPS, with what to do if one fails |
+
+## Optional: courses on the watch, without importing GPX files one by one
+
+Ride with GPS sends every pinned route to Garmin Connect, which sends it to the watch. This server fills the library and does the pinning.
+
+1. Create a free [Ride with GPS](https://ridewithgps.com) account. In its privacy settings, make new routes **private by default**: the API cannot set it per upload, and courses often start at home.
+2. Connect it to Garmin Connect and turn **Courses** on.
+3. On <https://ridewithgps.com/api/api_clients>, create an API client, then an auth token for it.
+4. In Cloudflare, open the worker, Settings > Variables and Secrets, and add `RWGPS_API_KEY` and `RWGPS_AUTH_TOKEN` as secrets.
+
+Then name the course in the session title after a map emoji: `Long run 4h · 🗺️ Bures +10`. Every night the courses of the next 8 days are pinned, soonest on top. Pins you added yourself are left alone.
+
+## Optional: read Garmin directly
+
+Create a key on <https://connect.garmin.com/app/settings/personalApiToken> and store it as the `GARMIN_PERSONAL_API_KEY` secret. Garmin changed its partner terms in October 2026 and intervals.icu expects to have to block Garmin data in its API. With the key set, missing HRV, sleep and resting HR are filled from Garmin automatically. The key lasts one year at most: `checkSources` says when it stops working.
+
 ## Load rules and the evidence behind them
 
 - **Single run: max +10% vs the longest run of the last 30 days.** In 5,205 Garmin runners followed for 18 months (Frandsen et al., *BJSM* 2025;59:1203-1210), a run 10-30% longer than that reference raised the overuse-injury rate 1.64x, 30-100% 1.52x, over 100% 2.28x. It was the clearest load signal. Used by `checkPlannedRuns`, `runningTolerance` and `nextWeekLoad`.
@@ -130,6 +156,13 @@ Then open Garmin Connect and check tomorrow's date.
 - **`updateWorkout` and `deleteEvent` are lightly tested.** The read tools and `createWorkout` are confirmed working end to end, watch included.
 - **Token refresh over long periods is untested.** If the connector goes stale, reconnecting takes a few seconds.
 - **Anyone with your worker URL sees the password page.** They cannot get further without the password, but the URL is not secret.
+
+## Tests
+
+```bash
+npm test                                             # course geometry and sync rules
+npx wrangler deploy --dry-run --outdir dist && node tests/e2e.mjs   # whole server, offline, with fake services
+```
 
 ## Cost
 

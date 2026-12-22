@@ -8,6 +8,8 @@
     "enabled": true
   },
   "upload_source_maps": true,
+  // Every night at 02:40 UTC: pin the courses of the coming sessions (does nothing without the Ride with GPS secrets).
+  "triggers": { "crons": ["40 2 * * *"] },
   // The id below is a placeholder. Deploy to Cloudflare replaces it with a
   // freshly provisioned namespace. Deploying manually? Run
   // `npx wrangler kv namespace create OAUTH_KV` and paste the real id here.
