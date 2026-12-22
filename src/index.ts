@@ -7,6 +7,7 @@ import { gapFactor, nextWeek, predictRace, readiness, sessionSpikes, SESSION_CAP
 import { buildCourse, elevationGain, lengthKm, parseCourse, thin, toGpx, type Pt } from "./courses";
 import { climbBook, climbsOfRun, progressReport, strideFatigue, type ClimbRun } from "./form";
 import { DATASETS, fillWellness, GarminPersonal, type GarminDataset } from "./garmin";
+import { trace } from "./plan";
 import { courseKey, RideWithGps, SETUP_HINT, syncCourses, type Route, type SyncState, type SyncStore } from "./ridewithgps";
 import { COEF, impactFromStreams, impactFromSummary, loadSeries, median, status, type Impact, type RunRefs, type RunSummary } from "./tolerance";
 
@@ -142,7 +143,7 @@ const range = {
 };
 
 export class MyMCP extends McpAgent<Env & Secrets> {
-  server = new McpServer({ name: "Intervals.icu", version: "2.7.0" });
+  server = new McpServer({ name: "Intervals.icu", version: "2.8.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -1195,6 +1196,44 @@ export class MyMCP extends McpAgent<Env & Secrets> {
         if (!save && !pin) return text({ preview: true, ...info });
         const note = built.reps ? `${built.reps} extra repeats of the ${Math.round(built.climb!.m)} m climb at km ${round(built.climb!.startKm)}` : undefined;
         return text({ ...info, saved: await saveCourse(this.rwgps(), name, built.points, { pin, replace, note }) });
+      },
+    );
+
+    this.server.tool(
+      "planCourse",
+      "Draw a new course anywhere, on real paths, from waypoints in order (coordinates from a map or place search, alternate low and high points for climbing). Returns km, D+, climbs and an estimate of the D+ Strava will show. Can run several laps and repeat the best climb to reach a D+ target within maxKm. Preview by default; gpx=true returns the file, save=true stores it, pin=true sends it to the watch. Always check first that the area is open to the public (quarries, military land, hunting days).",
+      {
+        name: z.string().min(1).max(40).describe("Short name shown on the watch"),
+        waypoints: z.array(z.object({ lat: z.number().min(-90).max(90), lon: z.number().min(-180).max(180) })).min(2).max(40),
+        loop: z.boolean().optional().describe("Come back to the start, default true"),
+        laps: z.number().int().min(1).max(5).optional().describe("Default 1, loops only"),
+        targetDplus: z.number().min(0).max(5000).optional().describe("Wanted D+ as measured on the track, m"),
+        maxKm: z.number().positive().max(120).optional(),
+        reps: z.number().int().min(0).max(60).optional(),
+        climbIndex: z.number().int().min(0).optional(),
+        gpx: z.boolean().optional(),
+        save: z.boolean().optional(),
+        pin: z.boolean().optional(),
+        replace: z.boolean().optional(),
+      },
+      async ({ name, waypoints, loop = true, laps = 1, targetDplus, maxKm, reps, climbIndex, gpx, save, pin, replace }) => {
+        const lap = await trace(waypoints, { loop });
+        const base = loop ? Array.from({ length: laps }, (_, i) => (i ? lap.slice(1) : lap)).flat() : lap;
+        const built = buildCourse(base, { targetDplus, maxKm, reps, climbIndex });
+        const info = clean({
+          name,
+          km: round(built.km),
+          dplus: round(built.dplus, 0),
+          stravaDplusEstimate: Math.round((built.dplus * 1.15) / 10) * 10,
+          lap: { km: round(lengthKm(lap)), dplus: round(elevationGain(lap), 0) },
+          reps: built.reps || undefined,
+          climb: built.climb && { atKm: round(built.climb.startKm), m: Math.round(built.climb.m), gain: Math.round(built.climb.gain), grade: round(built.climb.grade) },
+          climbs: built.climbs.slice(0, 8).map((c, i) => ({ index: i, atKm: round(c.startKm), m: Math.round(c.m), gain: Math.round(c.gain), grade: round(c.grade) })),
+          warning: targetDplus !== undefined && built.dplus < targetDplus * 0.9 ? "D+ target not reached within maxKm" : undefined,
+          gpx: gpx ? toGpx(name, thin(built.points)) : undefined,
+        });
+        if (!save && !pin) return text({ preview: true, ...info });
+        return text({ ...info, saved: await saveCourse(this.rwgps(), name, built.points, { pin, replace }) });
       },
     );
 

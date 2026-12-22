@@ -92,6 +92,7 @@ You will see a password page. Enter your `MCP_PASSWORD`. Once connected on web, 
 
 | `listCourses` | Courses in your Ride with GPS library, ranked by fit with a wanted distance and D+ |
 | `buildCourse` | Makes a course from ground you already know: takes a past run or a library course and repeats its best climb until the wanted D+ is reached, within a maximum distance |
+| `planCourse` | Draws a new course anywhere from waypoints, on real OpenStreetMap paths with elevation, with laps and climb repeats to reach a D+ target |
 | `uploadCourse` | Sends a GPX (or `lat,lon,ele` lines) to the library, and to the watch with `pin` |
 | `syncCourses` | Pins the courses the coming sessions need and unpins finished ones. Also runs every night at 02:40 UTC |
 | `deleteCourse` | Deletes a course this server uploaded |

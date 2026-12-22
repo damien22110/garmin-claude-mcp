@@ -28,6 +28,12 @@ for (let i = 0; i <= 320; i++) {
   alt.push(50 + Math.max(0, Math.min(60, (up ? i : 320 - i) - 100)));
 }
 
+const encode = (pts) => {
+  let [a, b] = [0, 0];
+  const one = (v) => { v = v < 0 ? ~(v << 1) : v << 1; let s = ""; while (v >= 32) { s += String.fromCharCode((32 | (v & 31)) + 63); v >>= 5; } return s + String.fromCharCode(v + 63); };
+  return pts.map(([x, y]) => { const [p, q] = [Math.round(x * 1e6), Math.round(y * 1e6)]; const s = one(p - a) + one(q - b); [a, b] = [p, q]; return s; }).join("");
+};
+
 async function outbound(req) {
   const u = new URL(req.url);
   const p = u.pathname;
@@ -84,6 +90,12 @@ async function outbound(req) {
     if (p.includes("/fitnessage/")) return json({ fitnessAge: 25 });
     if (p.includes("/activities/search/")) return json([{ activityId: 5, startTimeLocal: `${day(-1)} 08:00:00`, activityType: { typeKey: "trail_running" }, distance: 12000, duration: 4800, averageSpeed: 2.5, averageHR: 150, activityTrainingLoad: 180.4, impactLoad: 14.2 }]);
   }
+  if (u.host === "valhalla1.openstreetmap.de") {
+    const { locations: l } = await req.json();
+    assert.ok(l.length <= 10);
+    // Straight legs, 60 m higher at every other waypoint.
+    return json({ trip: { legs: l.slice(1).map((b, i) => ({ shape: encode([[l[i].lat, l[i].lon], [b.lat, b.lon]]), elevation: i % 2 ? [110, 80, 50] : [50, 80, 110] })) } });
+  }
   return json({ error: `unexpected ${req.method} ${req.url}` }, 500);
 }
 
@@ -129,7 +141,7 @@ const step = (m) => console.log(`ok  ${m}`);
   const mf = start({});
   const { client, call } = await connect(mf);
   const names = (await client.listTools()).tools.map((t) => t.name);
-  for (const n of ["coachSnapshot", "createWorkout", "listCourses", "uploadCourse", "buildCourse", "syncCourses", "deleteCourse", "garminDays", "garminActivities", "garminData", "strideFatigue", "climbBook", "progress", "checkSources"]) assert.ok(names.includes(n), n);
+  for (const n of ["coachSnapshot", "createWorkout", "listCourses", "uploadCourse", "buildCourse", "planCourse", "syncCourses", "deleteCourse", "garminDays", "garminActivities", "garminData", "strideFatigue", "climbBook", "progress", "checkSources"]) assert.ok(names.includes(n), n);
   assert.equal((await call("getWellness", { days: 3 })).length, 4);
   assert.match((await call("syncCourses")).error, /not set up/);
   assert.match((await call("garminDays")).error, /not set up/);
@@ -137,6 +149,9 @@ const step = (m) => console.log(`ok  ${m}`);
   assert.deepEqual([s.intervals.status, s.garmin.status, s.courses.status], ["ok", "not set up", "not set up"]);
   const b = await call("buildCourse", { name: "Ocean +8", activityId: "i9", targetDplus: 500, gpx: true });
   assert.ok(b.preview && b.gpx.startsWith("<?xml") && Math.abs(b.dplus - 500) < 45, JSON.stringify({ ...b, gpx: undefined }));
+  const zigzag = Array.from({ length: 12 }, (_, i) => ({ lat: i % 2 ? 0.006 : 0, lon: i * 0.002 }));
+  const plan = await call("planCourse", { name: "New", waypoints: zigzag, gpx: true });
+  assert.ok(plan.preview && plan.dplus > 250 && plan.km > 8 && plan.climbs[0].grade > 7 && plan.gpx.includes("<trkpt"), JSON.stringify({ ...plan, gpx: undefined }));
   assert.ok((await call("strideFatigue", { activityId: "i9" })).error);
   assert.equal((await call("climbBook", { minTimes: 1 })).climbs, 1);
   const before = seen.length;
