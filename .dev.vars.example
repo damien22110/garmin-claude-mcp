@@ -10,3 +10,10 @@ INTERVALS_ATHLETE_ID=i123456
 # Password you will type when connecting Claude. Generate with:
 #   openssl rand -hex 32
 MCP_PASSWORD=generate_a_long_random_string
+
+# Optional, courses to the watch. From https://ridewithgps.com/api/api_clients
+# RWGPS_API_KEY=
+# RWGPS_AUTH_TOKEN=
+
+# Optional, direct read of your Garmin data. From https://connect.garmin.com/app/settings/personalApiToken
+# GARMIN_PERSONAL_API_KEY=
